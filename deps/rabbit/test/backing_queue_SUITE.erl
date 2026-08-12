@@ -65,6 +65,7 @@ groups() ->
           msg_store,
           msg_store_read_many_fanout,
           msg_store_compaction_v2,
+          msg_store_v1_compat,
           msg_store_file_scan,
           msg_store_file_scan_v2,
           msg_store_gc_stuck_suspended,
@@ -462,6 +463,113 @@ assert_compacted_file_intact(Path, KeepMsgIds, MSCState) ->
 
 msg_store_file_path(VHost, MsgStore, FileName) ->
     filename:join([rabbit_vhost:msg_store_dir_path(VHost), atom_to_list(MsgStore), FileName]).
+
+%% None of the other msg_store_* tests ever produce or touch a v1 (.rdq)
+%% file: restart_msg_store_empty/0 always boots a store with no files at
+%% all, and a store with no v1 files writes v2 from the very first byte.
+%% msg_store_file_scan only covers the standalone scanner against
+%% hand-built files, never the live client read path, the v1-to-v2
+%% rollover on boot, or GC dispatching to the v1 code paths. This test
+%% hand-places a legacy v1 segment file to cover all of that.
+msg_store_v1_compat(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0,
+      ?MODULE, msg_store_v1_compat1, [Config]).
+
+msg_store_v1_compat1(_Config) ->
+    ok = rabbit_variable_queue:stop_msg_store(?VHOST),
+    Dir = filename:join([rabbit_vhost:msg_store_dir_path(?VHOST), atom_to_list(?PERSISTENT_MSG_STORE)]),
+    ok = rabbit_file:recursive_delete([Dir]),
+    ok = filelib:ensure_dir(filename:join(Dir, "nothing")),
+
+    %% Hand-write a legacy v1 segment file (0.rdq) with two messages of
+    %% deliberately different sizes (so that removing the larger one
+    %% leaves a hole the smaller one can be moved into during
+    %% compaction), with no clean.dot present, so the next boot must go
+    %% through dirty recovery and discover it purely from what's on disk
+    %% -- mirroring a store that predates the v2 format.
+    MsgId1 = msg_id_bin(v1_legacy_1),
+    LegacyMsg1 = {legacy, "first-v1-message", crypto:strong_rand_bytes(500)},
+    MsgId2 = msg_id_bin(v1_legacy_2),
+    LegacyMsg2 = {legacy, "second-v1-message"},
+    V1Record = fun(MsgId, Msg) ->
+        Bin = term_to_binary(Msg),
+        Size = byte_size(MsgId) + byte_size(Bin),
+        [<<Size:64>>, MsgId, Bin, <<255>>]
+    end,
+    ok = file:write_file(filename:join(Dir, "0.rdq"),
+        [V1Record(MsgId1, LegacyMsg1), V1Record(MsgId2, LegacyMsg2)]),
+
+    %% No matching client refs => dirty recovery. The ref-count generator
+    %% mimics the shape rabbit_classic_queue_index_v2:queue_index_walker/1
+    %% actually reports: a list of msg ids per batch.
+    Ref = rabbit_guid:gen(),
+    Gen = fun
+        ([])  -> finished;
+        (Ids) -> {Ids, []}
+    end,
+    ok = rabbit_variable_queue:start_msg_store(?VHOST, [Ref], {Gen, [MsgId1, MsgId2]}),
+    false = rabbit_vhost_msg_store:successfully_recovered_state(?VHOST, ?PERSISTENT_MSG_STORE),
+
+    {ok, Files1} = file:list_dir(Dir),
+    true = lists:member("0.rdq", Files1),
+    true = lists:any(fun(F) -> filename:extension(F) =:= ".sqs" end, Files1),
+
+    %% Both legacy messages must be readable through the live client API
+    %% (reader_open/reader_pread_parse_v1), not just the standalone scanner.
+    MSCState0 = msg_store_client_init(?PERSISTENT_MSG_STORE, Ref),
+    {{ok, LegacyMsg1}, MSCState1} = rabbit_msg_store:read(MsgId1, MSCState0),
+    {{ok, LegacyMsg2}, MSCState2} = rabbit_msg_store:read(MsgId2, MSCState1),
+
+    %% A newly written message must roll into a fresh v2 file: v2 records
+    %% must never be appended into the v1 file (open_current_file/5).
+    NewMsgId = msg_id_bin(new_v2_msg),
+    NewMsg = {payload, <<"a new v2 message">>},
+    ok = rabbit_msg_store:write(make_ref(), NewMsgId, NewMsg, MSCState2),
+    {{ok, NewMsg}, MSCState3} = rabbit_msg_store:read(NewMsgId, MSCState2),
+    ok = rabbit_msg_store:client_terminate(MSCState3),
+
+    %% Restart cleanly: last_v1_file is now persisted in clean.dot rather
+    %% than recomputed from disk, and everything must still read correctly.
+    ok = rabbit_variable_queue:stop_msg_store(?VHOST),
+    ok = rabbit_variable_queue:start_msg_store(?VHOST, [Ref], {fun([]) -> finished end, []}),
+    true = rabbit_vhost_msg_store:successfully_recovered_state(?VHOST, ?PERSISTENT_MSG_STORE),
+    MSCState4 = msg_store_client_init(?PERSISTENT_MSG_STORE, Ref),
+    {{ok, LegacyMsg1}, MSCState5} = rabbit_msg_store:read(MsgId1, MSCState4),
+    {{ok, LegacyMsg2}, MSCState6} = rabbit_msg_store:read(MsgId2, MSCState5),
+    {{ok, NewMsg}, MSCState7} = rabbit_msg_store:read(NewMsgId, MSCState6),
+
+    %% Removing the larger legacy message leaves the v1 file with live
+    %% data (the smaller one), so it goes through compact_file and
+    %% scan_and_vacuum_message_file dispatching to their v1 code paths,
+    %% not straight to deletion.
+    StorePid = rabbit_vhost_msg_store:vhost_store_pid(?VHOST, ?PERSISTENT_MSG_STORE),
+    GCPid = rabbit_msg_store:gc_pid(StorePid),
+    Path = msg_store_file_path(?VHOST, ?PERSISTENT_MSG_STORE, "0.rdq"),
+    SizeBeforeCompact = filelib:file_size(Path),
+    %% count_msg_refs registers refs via ets:update_counter/4, whose
+    %% Default already carries ref_count=1; on a fresh key the Increment
+    %% is added on top of that, so a message recovered this way starts
+    %% at ref_count=2 and needs two removes to be fully dereferenced.
+    {ok, _} = rabbit_msg_store:remove([{make_ref(), MsgId1}], MSCState7),
+    {ok, _} = rabbit_msg_store:remove([{make_ref(), MsgId1}], MSCState7),
+    timer:sleep(200),
+    ok = rabbit_msg_store_gc:compact(GCPid, 0),
+    timer:sleep(500),
+    true = filelib:is_regular(Path),
+    true = filelib:file_size(Path) < SizeBeforeCompact,
+    {{ok, LegacyMsg2}, MSCState8} = rabbit_msg_store:read(MsgId2, MSCState7),
+
+    %% Removing the last legacy message empties the v1 file, which goes
+    %% through delete_file's v1 dispatch and disappears entirely.
+    {ok, _} = rabbit_msg_store:remove([{make_ref(), MsgId2}], MSCState8),
+    {ok, _} = rabbit_msg_store:remove([{make_ref(), MsgId2}], MSCState8),
+    timer:sleep(500),
+    {ok, Files2} = file:list_dir(Dir),
+    false = lists:member("0.rdq", Files2),
+
+    ok = rabbit_msg_store:client_terminate(MSCState8),
+    restart_msg_store_empty(),
+    passed.
 
 restart_msg_store_empty() ->
     ok = rabbit_variable_queue:stop_msg_store(?VHOST),
