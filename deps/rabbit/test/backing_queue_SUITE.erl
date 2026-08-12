@@ -400,14 +400,17 @@ msg_store_compaction_v2_1(_Config) ->
     GenRef = fun() -> GenRefFun(msc) end,
     restart_msg_store_empty(),
     Ref = rabbit_guid:gen(),
-    MSCState0 = msg_store_client_init(?PERSISTENT_MSG_STORE, Ref),
+    %% Writes must be confirmed on disk before we measure file sizes below:
+    %% with no confirm callback the message store never arms its periodic
+    %% write-buffer flush (update_pending_confirms/3 short-circuits), so
+    %% small messages can sit unflushed in memory indefinitely.
+    {Cap, MSCState0} = msg_store_client_init_capture(?PERSISTENT_MSG_STORE, Ref),
     MsgIds = [{GenRef(), msg_id_bin(N), 50 + (N * 37 rem 400)} || N <- lists:seq(1, 60)],
-    MSCState1 = lists:foldl(fun({SeqId, MsgId, BodySize}, MSCStateM) ->
+    MSCState = lists:foldl(fun({SeqId, MsgId, BodySize}, MSCStateM) ->
         ok = rabbit_msg_store:write(SeqId, MsgId, crypto:strong_rand_bytes(BodySize), MSCStateM),
         MSCStateM
     end, MSCState0, MsgIds),
-    ok = rabbit_msg_store:client_terminate(MSCState1),
-    MSCState = msg_store_client_init(?PERSISTENT_MSG_STORE, Ref),
+    ok = on_disk_await(Cap, [{SeqId, MsgId} || {SeqId, MsgId, _} <- MsgIds]),
 
     StorePid = rabbit_vhost_msg_store:vhost_store_pid(?VHOST, ?PERSISTENT_MSG_STORE),
     GCPid = rabbit_msg_store:gc_pid(StorePid),
@@ -449,6 +452,7 @@ msg_store_compaction_v2_1(_Config) ->
     ok = assert_compacted_file_intact(Path, KeepMsgIds2, MSCState),
 
     ok = rabbit_msg_store:client_terminate(MSCState),
+    ok = on_disk_stop(Cap),
     restart_msg_store_empty(),
     passed.
 
