@@ -64,7 +64,9 @@ groups() ->
      {backing_queue_tests, [], [
           msg_store,
           msg_store_read_many_fanout,
+          msg_store_compaction_v2,
           msg_store_file_scan,
+          msg_store_file_scan_v2,
           msg_store_gc_stuck_suspended,
           msg_store_gc_stuck_mid_callback,
           {backing_queue_v2, [], Common ++ V2Only}
@@ -377,6 +379,89 @@ msg_store_read_many_fanout1(_Config) ->
                    MSCStateN
            end),
     passed.
+
+%% Compaction of a v2 (.sqs) segment file is the one path that isn't
+%% adequately covered by scanning hand-built files (msg_store_file_scan_v2):
+%% do_compact_file/5 moves messages into holes written by blank_holes_in_file,
+%% and when a moved message is smaller than the hole it landed in (the
+%% common case with mixed message sizes), whatever remains of that hole is
+%% arbitrary leftover bytes rather than a HOLE/SMALL_HOLE record, unless
+%% those residual gaps get re-marked against the final layout. A structural
+%% scan of the compacted file, not just reads through the index, is what
+%% actually proves this: reads alone would succeed even if compaction never
+%% touched the surviving messages' bytes at all.
+msg_store_compaction_v2(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0,
+      ?MODULE, msg_store_compaction_v2_1, [Config]).
+
+msg_store_compaction_v2_1(_Config) ->
+    GenRefFun = fun(Key) -> V = case get(Key) of undefined -> 0; V0 -> V0 end, put(Key, V + 1), V end,
+    GenRef = fun() -> GenRefFun(msc) end,
+    restart_msg_store_empty(),
+    Ref = rabbit_guid:gen(),
+    MSCState0 = msg_store_client_init(?PERSISTENT_MSG_STORE, Ref),
+    MsgIds = [{GenRef(), msg_id_bin(N), 50 + (N * 37 rem 400)} || N <- lists:seq(1, 60)],
+    MSCState1 = lists:foldl(fun({SeqId, MsgId, BodySize}, MSCStateM) ->
+        ok = rabbit_msg_store:write(SeqId, MsgId, crypto:strong_rand_bytes(BodySize), MSCStateM),
+        MSCStateM
+    end, MSCState0, MsgIds),
+    ok = rabbit_msg_store:client_terminate(MSCState1),
+    MSCState = msg_store_client_init(?PERSISTENT_MSG_STORE, Ref),
+
+    StorePid = rabbit_vhost_msg_store:vhost_store_pid(?VHOST, ?PERSISTENT_MSG_STORE),
+    GCPid = rabbit_msg_store:gc_pid(StorePid),
+    Path = msg_store_file_path(?VHOST, ?PERSISTENT_MSG_STORE, "0.sqs"),
+
+    %% Keep a scattered subset (every 7th message) and remove the rest.
+    %% A single burst-remove like this lands all of file 0's candidacy in
+    %% one gc_candidate timer window, which maybe_gc/2's anti-thrash check
+    %% then permanently defers (nothing removes from file 0 again to
+    %% re-trigger reconsideration), so drive compaction directly instead
+    %% of waiting on the timer, the same way msg_store_gc_stuck_mid_callback
+    %% does elsewhere in this suite.
+    {KeepMsgs, RemoveMsgs} = lists:partition(
+        fun({_, _, N}) -> N rem 7 =:= 0 end,
+        [{SeqId, MsgId, N} || {N, {SeqId, MsgId, _BodySize}} <- lists:enumerate(MsgIds)]),
+    KeepMsgIds = [MsgId || {_, MsgId, _} <- KeepMsgs],
+    {ok, _} = rabbit_msg_store:remove([{SeqId, MsgId} || {SeqId, MsgId, _} <- RemoveMsgs], MSCState),
+    timer:sleep(200),
+    SizeBefore = filelib:file_size(Path),
+    ok = rabbit_msg_store_gc:compact(GCPid, 0),
+    timer:sleep(500),
+    true = filelib:file_size(Path) < SizeBefore,
+    ok = assert_compacted_file_intact(Path, KeepMsgIds, MSCState),
+
+    %% Compact a second time after removing more of the survivors: this
+    %% exercises scan_and_vacuum_message_file re-scanning a file that
+    %% already contains HOLE/SMALL_HOLE records written by the *previous*
+    %% compaction, not just holes derived directly from the original
+    %% (pre-compaction) layout.
+    {KeepMsgs2, RemoveMsgs2} = lists:partition(
+        fun({_, _, N}) -> N rem 3 =:= 0 end,
+        [{SeqId, MsgId, N} || {N, {SeqId, MsgId}} <- lists:enumerate(
+            [{SeqId, MsgId} || {SeqId, MsgId, _} <- KeepMsgs])]),
+    KeepMsgIds2 = [MsgId || {_, MsgId, _} <- KeepMsgs2],
+    {ok, _} = rabbit_msg_store:remove([{SeqId, MsgId} || {SeqId, MsgId, _} <- RemoveMsgs2], MSCState),
+    timer:sleep(200),
+    ok = rabbit_msg_store_gc:compact(GCPid, 0),
+    timer:sleep(500),
+    ok = assert_compacted_file_intact(Path, KeepMsgIds2, MSCState),
+
+    ok = rabbit_msg_store:client_terminate(MSCState),
+    restart_msg_store_empty(),
+    passed.
+
+assert_compacted_file_intact(Path, KeepMsgIds, MSCState) ->
+    lists:foreach(fun(MsgId) ->
+        {{ok, _}, _} = rabbit_msg_store:read(MsgId, MSCState)
+    end, KeepMsgIds),
+    {ok, ScannedEntries} = rabbit_msg_store:scan_file_for_valid_messages(Path),
+    ScannedMsgIds = lists:sort([MsgId || {MsgId, _TotalSize, _Offset} <- ScannedEntries]),
+    ScannedMsgIds = lists:sort(KeepMsgIds),
+    ok.
+
+msg_store_file_path(VHost, MsgStore, FileName) ->
+    filename:join([rabbit_vhost:msg_store_dir_path(VHost), atom_to_list(MsgStore), FileName]).
 
 restart_msg_store_empty() ->
     ok = rabbit_variable_queue:stop_msg_store(?VHOST),
@@ -717,6 +802,117 @@ msg_store_file_scan1(Config) ->
     end, lists:seq(-9, -1)),
     %% All good!!
     passed.
+
+%% Same idea as msg_store_file_scan/1, but for the v2 (.sqs) shared
+%% store format: typed HOLE/SMALL_HOLE/MESSAGE records instead of
+%% zero-filled gaps, and no length-ambiguous scanning (format is
+%% inferred from the .sqs extension).
+msg_store_file_scan_v2(Config) ->
+    passed = rabbit_ct_broker_helpers:rpc(Config, 0,
+      ?MODULE, msg_store_file_scan_v2_1, [Config]).
+
+msg_store_file_scan_v2_1(Config) ->
+    Scan = fun (Blocks) ->
+        Expected = gen_result_v2(Blocks),
+        Path = gen_msg_file_v2(Config, Blocks),
+        Result = rabbit_msg_store:scan_file_for_valid_messages(Path),
+        ok = file:delete(Path),
+        case Result of
+            Expected -> ok;
+            _ -> {expected, Expected, got, Result}
+        end
+    end,
+    %% Empty files (nothing but the header).
+    ok = Scan([]),
+    ok = Scan([{hole, 1024}]),
+    ok = Scan([{hole, 1024 * 1024}]),
+    %% One-message files, with and without surrounding holes.
+    ok = Scan([{msg, gen_id(), gen_msg()}]),
+    ok = Scan([{msg, gen_id(), <<>>}]),
+    ok = Scan([{small_hole, 3}, {msg, gen_id(), gen_msg()}]),
+    ok = Scan([{hole, 1024}, {msg, gen_id(), gen_msg()}]),
+    ok = Scan([{msg, gen_id(), gen_msg()}, {small_hole, 2}]),
+    ok = Scan([{msg, gen_id(), gen_msg()}, {hole, 1024}]),
+    %% Multiple messages, with and without holes in between.
+    ok = Scan([{msg, gen_id(), gen_msg()} || _ <- lists:seq(1, 20)]),
+    ok = Scan([
+        {hole, 1024},
+        {msg, gen_id(), gen_msg()},
+        {small_hole, 1},
+        {msg, gen_id(), gen_msg()},
+        {hole, 1024 * 1024},
+        {msg, gen_id(), gen_msg()}
+    ]),
+    %% Duplicate messages.
+    Msg = {msg, gen_id(), gen_msg()},
+    ok = Scan([Msg, Msg]),
+    ok = Scan([Msg, {hole, 1024}, Msg]),
+    %% A hole larger than the scan block size (exercises the seek-past path).
+    ok = Scan([{hole, 8 * 1024 * 1024}, {msg, gen_id(), gen_msg()}]),
+    %% Torn records at EOF.
+    ok = Scan([
+        {msg, gen_id(), gen_msg()},
+        {bin, <<3:8, 999999:32, (gen_id())/binary, "not enough bytes">>}
+    ]),
+    ok = Scan([
+        {msg, gen_id(), gen_msg()},
+        {bin, <<2:8, 999999:32>>}
+    ]),
+    %% Unrecognised record types, including the reserved 0 byte.
+    lists:foreach(fun(Type) ->
+        Path = gen_msg_file_v2(Config, [{bin, <<Type:8, "garbage">>}]),
+        ok = try
+            rabbit_msg_store:scan_file_for_valid_messages(Path),
+            {unexpected_success, Type}
+        catch
+            error:{rabbit_msg_store_v2_scan, unrecognised_record_type, Type, 64} -> ok
+        end,
+        ok = file:delete(Path)
+    end, [0, 4, 5, 200, 255]),
+    passed.
+
+gen_msg_file_v2(Config, Blocks) ->
+    PrivDir = ?config(priv_dir, Config),
+    TmpFile = integer_to_list(erlang:unique_integer([positive])) ++ ".sqs",
+    Path = filename:join(PrivDir, TmpFile),
+    %% The header content itself is never validated on the read path;
+    %% any 64 bytes will do here.
+    Header = <<0:64/unit:8>>,
+    ok = file:write_file(Path, [Header | [case Block of
+        {bin, Bin} ->
+            Bin;
+        {hole, Size} ->
+            %% Inner bytes of a HOLE are never interpreted by the scanner.
+            [<<2:8, Size:32>>, <<0:(Size - 5)/unit:8>>];
+        {small_hole, Size} when Size >= 1, Size =< 4 ->
+            binary:copy(<<1:8>>, Size);
+        {msg, MsgId, Msg} ->
+            Size = 21 + byte_size(Msg),
+            [<<3:8, Size:32>>, MsgId, Msg]
+    end || Block <- Blocks]]),
+    Path.
+
+gen_result_v2(Blocks) ->
+    {ok, gen_result_v2(Blocks, 64, [])}.
+
+gen_result_v2([], _, Acc) ->
+    Acc;
+gen_result_v2([{bin, Bin}|Tail], Offset, Acc) ->
+    gen_result_v2(Tail, Offset + byte_size(Bin), Acc);
+gen_result_v2([{hole, Size}|Tail], Offset, Acc) ->
+    gen_result_v2(Tail, Offset + Size, Acc);
+gen_result_v2([{small_hole, Size}|Tail], Offset, Acc) ->
+    gen_result_v2(Tail, Offset + Size, Acc);
+gen_result_v2([{msg, MsgId, Msg}|Tail], Offset, Acc) ->
+    Size = 21 + byte_size(Msg),
+    %% Only the first MsgId found (lowest offset) is returned when
+    %% duplicates exist.
+    case lists:keymember(MsgId, 1, Acc) of
+        false ->
+            gen_result_v2(Tail, Offset + Size, [{MsgId, Size, Offset}|Acc]);
+        true ->
+            gen_result_v2(Tail, Offset + Size, Acc)
+    end.
 
 gen_id() ->
     rand:bytes(16).

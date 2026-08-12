@@ -40,7 +40,22 @@
 -define(CLEAN_FILENAME, "clean.dot").
 -define(FILE_SUMMARY_FILENAME, "file_summary.ets").
 
--define(FILE_EXTENSION,        ".rdq").
+-define(FILE_EXTENSION_V1,     ".rdq").
+-define(FILE_EXTENSION_V2,     ".sqs").
+
+%% v2 segment file header: MAGIC:32, VERSION:8, reserved (zero-filled).
+%% "RSQS" (Rabbit Shared Queue Store), distinct from "RCQS"/"RCQI".
+-define(V2_MAGIC,       16#52535153).
+-define(V2_VERSION,     2).
+-define(V2_HEADER_SIZE, 64).
+
+%% v2 record types. Type 0 is reserved forever: a zero-filled or
+%% uninitialised region can then never accidentally look like a
+%% valid record.
+-define(REC_RESERVED,   0).
+-define(REC_SMALL_HOLE, 1).
+-define(REC_HOLE,       2).
+-define(REC_MESSAGE,    3).
 
 %% We keep track of flying messages for writes and removes. The idea is that
 %% when a remove comes in before we could process the write, we skip the
@@ -109,7 +124,10 @@
           %% client ref to synced messages mapping
           cref_to_msg_ids,
           %% See CREDIT_DISC_BOUND in rabbit.hrl
-          credit_disc_bound
+          credit_disc_bound,
+          %% Highest-numbered v1 (.rdq) file, or 'none' if the store has
+          %% no v1 files at all.
+          last_v1_file
         }).
 
 -record(client_msstate,
@@ -121,7 +139,8 @@
           file_handles_ets,
           cur_file_cache_ets,
           flying_ets,
-          credit_disc_bound
+          credit_disc_bound,
+          last_v1_file
         }).
 
 -record(file_summary,
@@ -132,7 +151,8 @@
           index_ets,
           file_summary_ets,
           file_handles_ets,
-          msg_store
+          msg_store,
+          last_v1_file
         }).
 
 -record(dying_client,
@@ -149,23 +169,26 @@
                                 index_ets        :: ets:tid(),
                                 file_summary_ets :: ets:tid(),
                                 file_handles_ets :: ets:tid(),
-                                msg_store        :: server()
+                                msg_store        :: server(),
+                                last_v1_file     :: file_num() | 'none'
                               }.
 
 -type server() :: pid() | atom().
 -type client_ref() :: binary().
 -type file_num() :: non_neg_integer().
+-type file_format() :: 'v1' | 'v2'.
 -type client_msstate() :: #client_msstate {
                       server             :: server(),
                       client_ref         :: client_ref(),
-                      reader             :: undefined | {non_neg_integer(), file:fd()},
+                      reader             :: undefined | {file_num(), file:fd(), file_format()},
                       index_ets          :: any(),
                       %% Stored as binary() as opposed to file:filename() to save memory.
                       dir                :: binary(),
                       file_handles_ets   :: ets:tid(),
                       cur_file_cache_ets :: ets:tid(),
                       flying_ets         :: ets:tid(),
-                      credit_disc_bound  :: {pos_integer(), pos_integer()}}.
+                      credit_disc_bound  :: {pos_integer(), pos_integer()},
+                      last_v1_file       :: file_num() | 'none'}.
 -type msg_ref_delta_gen(A) ::
         fun ((A) -> 'finished' |
                     {rabbit_types:msg_id(), non_neg_integer(), A}).
@@ -408,7 +431,7 @@ gc_pid(Server) ->
 -spec client_init(server(), client_ref(), maybe_msg_id_fun()) -> client_msstate().
 
 client_init(Server, Ref, MsgOnDiskFun) when is_pid(Server); is_atom(Server) ->
-    {IndexEts, Dir, FileHandlesEts, CurFileCacheEts, FlyingEts} =
+    {IndexEts, Dir, FileHandlesEts, CurFileCacheEts, FlyingEts, LastV1File} =
         gen_server2:call(
           Server, {new_client_state, Ref, self(), MsgOnDiskFun},
           infinity),
@@ -422,7 +445,8 @@ client_init(Server, Ref, MsgOnDiskFun) when is_pid(Server); is_atom(Server) ->
                       file_handles_ets   = FileHandlesEts,
                       cur_file_cache_ets = CurFileCacheEts,
                       flying_ets         = FlyingEts,
-                      credit_disc_bound  = CreditDiscBound }.
+                      credit_disc_bound  = CreditDiscBound,
+                      last_v1_file       = LastV1File }.
 
 -spec client_terminate(client_msstate()) -> 'ok'.
 
@@ -518,7 +542,8 @@ read_many_file2(MsgIds0, CState = #client_msstate{ dir              = Dir,
                                                    index_ets        = IndexEts,
                                                    file_handles_ets = FileHandlesEts,
                                                    reader           = Reader0,
-                                                   client_ref       = Ref }, Acc0, File) ->
+                                                   client_ref       = Ref,
+                                                   last_v1_file     = LastV1File }, Acc0, File) ->
     %% Mark file handle open.
     mark_handle_open(FileHandlesEts, File, Ref),
     %% Get index for all Msgids in File.
@@ -539,7 +564,7 @@ read_many_file2(MsgIds0, CState = #client_msstate{ dir              = Dir,
             %% Then we can do the consolidation to get the pread LocNums.
             LocNums = consolidate_reads(MsgLocations, []),
             %% Read the data from the file.
-            Reader = reader_open(Reader0, Dir, File),
+            Reader = reader_open(Reader0, Dir, File, LastV1File),
             {ok, Msgs} = reader_pread(Reader, LocNums),
             %% Before we continue the read_many calls we must remove the
             %% MsgIds we have read from the list and add the messages to
@@ -642,8 +667,10 @@ client_read3(#msg_location { msg_id = MsgId, file = File },
     end.
 
 read_from_disk(#msg_location { msg_id = MsgId, file = File, offset = Offset,
-                               total_size = TotalSize }, State = #client_msstate{ reader = Reader0, dir = Dir }) ->
-    Reader = reader_open(Reader0, Dir, File),
+                               total_size = TotalSize },
+               State = #client_msstate{ reader = Reader0, dir = Dir,
+                                        last_v1_file = LastV1File }) ->
+    Reader = reader_open(Reader0, Dir, File, LastV1File),
     Msg = case reader_pread(Reader, [{Offset, TotalSize}]) of
         {ok, [Msg0]} ->
             Msg0;
@@ -659,7 +686,7 @@ read_from_disk(#msg_location { msg_id = MsgId, file = File, offset = Offset,
     {Msg, State#client_msstate{ reader = Reader }}.
 
 %%----------------------------------------------------------------------------
-%% Reader functions. A reader is a file num + fd tuple.
+%% Reader functions. A reader is a file num + fd + format tuple.
 %%----------------------------------------------------------------------------
 
 %% The reader tries to keep the FD open for subsequent reads.
@@ -668,43 +695,66 @@ read_from_disk(#msg_location { msg_id = MsgId, file = File, offset = Offset,
 %%
 %% The FD will be closed when the queue hibernates to save
 %% resources.
-reader_open(Reader, Dir, File) ->
+%%
+%% We compute and cache the file's format here so that reader_pread/2
+%% doesn't need LastV1File (or to recompute file_format/2) on every read:
+%% a reader is only ever used against the file it was just opened for.
+reader_open(Reader, Dir, File, LastV1File) ->
+    Format = file_format(File, LastV1File),
     {ok, Fd} = case Reader of
-        {File, Fd0} ->
+        {File, Fd0, _} ->
             {ok, Fd0};
-        {_AnotherFile, Fd0} ->
+        {_AnotherFile, Fd0, _} ->
             ok = file:close(Fd0),
-            file:open(form_filename(Dir, filenum_to_name(File)),
+            file:open(form_filename(Dir, filenum_to_name(File, LastV1File)),
                       [binary, read, raw]);
         undefined ->
-            file:open(form_filename(Dir, filenum_to_name(File)),
+            file:open(form_filename(Dir, filenum_to_name(File, LastV1File)),
                       [binary, read, raw])
     end,
-    {File, Fd}.
+    {File, Fd, Format}.
 
-reader_pread({_, Fd}, LocNums) ->
+reader_pread({_, Fd, Format}, LocNums) ->
     case file:pread(Fd, LocNums) of
-        {ok, DataL} -> {ok, reader_pread_parse(DataL)};
+        {ok, DataL} -> {ok, reader_pread_parse(DataL, Format)};
         KO -> KO
     end.
 
-reader_pread_parse([<<Size:64,
-                      _MsgId:16/binary,
-                      Rest0/bits>>|Tail]) ->
+reader_pread_parse(DataL, v1) -> reader_pread_parse_v1(DataL);
+reader_pread_parse(DataL, v2) -> reader_pread_parse_v2(DataL).
+
+reader_pread_parse_v1([<<Size:64,
+                         _MsgId:16/binary,
+                         Rest0/bits>>|Tail]) ->
     BodyBinSize = Size - 16, %% Remove size of MsgId.
     <<MsgBodyBin:BodyBinSize/binary,
       255, %% OK marker.
       Rest/bits>> = Rest0,
-    [binary_to_term(MsgBodyBin)|reader_pread_parse([Rest|Tail])];
-reader_pread_parse([<<>>]) ->
+    [binary_to_term(MsgBodyBin)|reader_pread_parse_v1([Rest|Tail])];
+reader_pread_parse_v1([<<>>]) ->
     [];
-reader_pread_parse([<<>>|Tail]) ->
-    reader_pread_parse(Tail).
+reader_pread_parse_v1([<<>>|Tail]) ->
+    reader_pread_parse_v1(Tail).
+
+%% Locations come straight from the index with exact total sizes, so we
+%% trust Type/Size here rather than re-validating them (that is the
+%% scanner's job).
+reader_pread_parse_v2([<<?REC_MESSAGE:8, Size:32,
+                         _MsgId:16/binary,
+                         Rest0/bits>>|Tail]) ->
+    BodyBinSize = Size - 21,
+    <<MsgBodyBin:BodyBinSize/binary,
+      Rest/bits>> = Rest0,
+    [binary_to_term(MsgBodyBin)|reader_pread_parse_v2([Rest|Tail])];
+reader_pread_parse_v2([<<>>]) ->
+    [];
+reader_pread_parse_v2([<<>>|Tail]) ->
+    reader_pread_parse_v2(Tail).
 
 reader_close(Reader) ->
     case Reader of
         undefined -> ok;
-        {_File, Fd} -> ok = file:close(Fd)
+        {_File, Fd, _Format} -> ok = file:close(Fd)
     end.
 
 %%----------------------------------------------------------------------------
@@ -734,7 +784,7 @@ init([VHost, Type, BaseDir, ClientRefs, StartupFunState]) ->
     %% we start recovering messages from the files on disk.
     {FileSummaryRecovered, FileSummaryEts} =
         recover_file_summary(AttemptFileSummaryRecovery, Dir),
-    {CleanShutdown, IndexEts, ClientRefs1} =
+    {CleanShutdown, IndexEts, ClientRefs1, LastV1File} =
         recover_index_and_client_refs(FileSummaryRecovered,
                                       ClientRefs, Dir, Name),
     Clients = maps:from_list(
@@ -765,7 +815,8 @@ init([VHost, Type, BaseDir, ClientRefs, StartupFunState]) ->
                                 index_ets        = IndexEts,
                                 file_summary_ets = FileSummaryEts,
                                 file_handles_ets = FileHandlesEts,
-                                msg_store        = self()
+                                msg_store        = self(),
+                                last_v1_file     = LastV1File
                               }),
 
     CreditDiscBound = rabbit_misc:get_env(rabbit, msg_store_credit_disc_bound,
@@ -789,7 +840,8 @@ init([VHost, Type, BaseDir, ClientRefs, StartupFunState]) ->
                        successfully_recovered = CleanShutdown,
                        file_size_limit        = FileSizeLimit,
                        cref_to_msg_ids        = #{},
-                       credit_disc_bound      = CreditDiscBound
+                       credit_disc_bound      = CreditDiscBound,
+                       last_v1_file           = LastV1File
                      },
     %% If we didn't recover the msg location index then we need to
     %% rebuild it now.
@@ -799,15 +851,50 @@ init([VHost, Type, BaseDir, ClientRefs, StartupFunState]) ->
                   end,
     ?LOG_DEBUG("Rebuilding message location index after ~ts shutdown...",
                      [Cleanliness]),
-    {CurOffset, State1 = #msstate { current_file = CurFile }} =
+    {CurOffset0, State1 = #msstate { current_file = CurFile0 }} =
         build_index(CleanShutdown, StartupFunState, State),
     ?LOG_DEBUG("Finished rebuilding index", []),
     %% Open the most recent file.
-    {ok, CurHdl} = writer_recover(Dir, CurFile, CurOffset),
-    {ok, State1 #msstate { current_file_handle = CurHdl,
-                           current_file_offset = CurOffset },
+    {CurFile, CurOffset, CurHdl} =
+        open_current_file(Dir, CurFile0, CurOffset0, LastV1File,
+                          State1 #msstate.file_summary_ets),
+    {ok, State1 #msstate { current_file         = CurFile,
+                           current_file_handle  = CurHdl,
+                           current_file_offset  = CurOffset },
      hibernate,
      {backoff, ?HIBERNATE_AFTER_MIN, ?HIBERNATE_AFTER_MIN, ?DESIRED_HIBERNATE}}.
+
+%% The current write file must always be v2. build_index/3 may have left
+%% us pointing at a v1 file, either because the store predates v2 or
+%% because nothing has been written since upgrading: in that case we
+%% force a roll to a fresh v2 file (CurFile0 + 1) before accepting any
+%% writes. Separately, if the recovered v2 "current" file has nothing
+%% but (at most) a partial header in it, we (re)create it fresh via
+%% writer_open/2 rather than let writer_recover/3's truncate conjure up
+%% a correct 64-byte header out of implicit zero-fill.
+open_current_file(Dir, CurFile, CurOffset, LastV1File, FileSummaryEts) ->
+    case file_format(CurFile, LastV1File) of
+        v1 ->
+            NextFile = CurFile + 1,
+            true = ets:insert(FileSummaryEts, #file_summary {
+                                file             = NextFile,
+                                valid_total_size = 0,
+                                file_size        = ?V2_HEADER_SIZE,
+                                locked           = false }),
+            {ok, Hdl} = writer_open(Dir, NextFile),
+            {NextFile, ?V2_HEADER_SIZE, Hdl};
+        v2 when CurOffset =< ?V2_HEADER_SIZE ->
+            true = ets:insert(FileSummaryEts, #file_summary {
+                                file             = CurFile,
+                                valid_total_size = 0,
+                                file_size        = ?V2_HEADER_SIZE,
+                                locked           = false }),
+            {ok, Hdl} = writer_open(Dir, CurFile),
+            {CurFile, ?V2_HEADER_SIZE, Hdl};
+        v2 ->
+            {ok, Hdl} = writer_recover(Dir, CurFile, CurOffset),
+            {CurFile, CurOffset, Hdl}
+    end.
 
 prioritise_call(Msg, _From, _Len, _State) ->
     case Msg of
@@ -842,11 +929,12 @@ handle_call({new_client_state, CRef, CPid, MsgOnDiskFun}, _From,
                                file_handles_ets   = FileHandlesEts,
                                cur_file_cache_ets = CurFileCacheEts,
                                flying_ets         = FlyingEts,
-                               clients            = Clients }) ->
+                               clients            = Clients,
+                               last_v1_file       = LastV1File }) ->
     Clients1 = maps:put(CRef, {CPid, MsgOnDiskFun}, Clients),
     erlang:monitor(process, CPid),
     reply({IndexEts, Dir, FileHandlesEts,
-           CurFileCacheEts, FlyingEts},
+           CurFileCacheEts, FlyingEts, LastV1File},
           State #msstate { clients = Clients1 });
 
 handle_call({client_terminate, CRef}, _From, State) ->
@@ -1005,7 +1093,8 @@ terminate(Reason, State = #msstate { index_ets           = IndexEts,
     [true = ets:delete(T) || T <- [FileSummaryEts, FileHandlesEts,
                                    CurFileCacheEts, FlyingEts]],
     index_terminate(IndexEts, Dir),
-    case store_recovery_terms([{client_refs, maps:keys(Clients)}], Dir) of
+    case store_recovery_terms([{client_refs, maps:keys(Clients)},
+                               {last_v1_file, State #msstate.last_v1_file}], Dir) of
         ok           ->
             ?LOG_INFO("Message store for directory '~ts' is stopped", [Dir]),
             ok;
@@ -1290,13 +1379,13 @@ flush_or_roll_to_new_file(
     true = ets:insert_new(FileSummaryEts, #file_summary {
                             file             = NextFile,
                             valid_total_size = 0,
-                            file_size        = 0,
+                            file_size        = ?V2_HEADER_SIZE,
                             locked           = false }),
     %% Delete messages from the cache that were written to disk.
     true = ets:match_delete(CurFileCacheEts, {'_', '_', 0}),
     State1 #msstate { current_file_handle = NextHdl,
                       current_file        = NextFile,
-                      current_file_offset = 0 };
+                      current_file_offset = ?V2_HEADER_SIZE };
 %% If we need to flush, do so here.
 flush_or_roll_to_new_file(_, flush, State) ->
     internal_sync(State);
@@ -1312,8 +1401,8 @@ write_large_message(MsgId, MsgBodyBin,
                                   file_summary_ets    = FileSummaryEts,
                                   cur_file_cache_ets  = CurFileCacheEts }) ->
     {LargeMsgFile, LargeMsgHdl} = case CurOffset of
-        %% We haven't written in the file yet. Use it.
-        0 ->
+        %% We haven't written anything but the header in the file yet. Use it.
+        ?V2_HEADER_SIZE ->
             {CurFile, CurHdl};
         %% Flush the current file and close it. Open a new file.
         _ ->
@@ -1326,10 +1415,13 @@ write_large_message(MsgId, MsgBodyBin,
     %% Write the message directly and close the file.
     TotalSize = writer_direct_write(LargeMsgHdl, MsgId, MsgBodyBin),
     ok = writer_close(LargeMsgHdl),
-    %% Update ets with the new information.
+    %% Update ets with the new information. Either way the large message
+    %% lands immediately after the header: LargeMsgFile is either the
+    %% current file with nothing but its header written so far, or a
+    %% freshly opened file whose header was just written by writer_open/2.
     ok = index_insert(IndexEts,
            #msg_location { msg_id = MsgId, ref_count = 1, file = LargeMsgFile,
-                           offset = 0, total_size = TotalSize }),
+                           offset = ?V2_HEADER_SIZE, total_size = TotalSize }),
     State1 = case CurFile of
         %% We didn't open a new file. We must update the existing value.
         LargeMsgFile ->
@@ -1345,11 +1437,11 @@ write_large_message(MsgId, MsgBodyBin,
             true = ets:insert_new(FileSummaryEts, #file_summary {
                                     file             = LargeMsgFile,
                                     valid_total_size = TotalSize,
-                                    file_size        = TotalSize,
+                                    file_size        = ?V2_HEADER_SIZE + TotalSize,
                                     locked           = false }),
             delete_file_if_empty(CurFile, State0 #msstate { current_file_handle = LargeMsgHdl,
                                                             current_file        = LargeMsgFile,
-                                                            current_file_offset = TotalSize })
+                                                            current_file_offset = ?V2_HEADER_SIZE + TotalSize })
     end,
     %% Roll over to the next file.
     NextFile = LargeMsgFile + 1,
@@ -1357,7 +1449,7 @@ write_large_message(MsgId, MsgBodyBin,
     true = ets:insert_new(FileSummaryEts, #file_summary {
                             file             = NextFile,
                             valid_total_size = 0,
-                            file_size        = 0,
+                            file_size        = ?V2_HEADER_SIZE,
                             locked           = false }),
     %% Delete messages from the cache that were written to disk.
     true = ets:match_delete(CurFileCacheEts, {'_', '_', 0}),
@@ -1365,7 +1457,7 @@ write_large_message(MsgId, MsgBodyBin,
     State = internal_sync(State1),
     State #msstate { current_file_handle = NextHdl,
                      current_file        = NextFile,
-                     current_file_offset = 0 }.
+                     current_file_offset = ?V2_HEADER_SIZE }.
 
 contains_message(MsgId, From, State = #msstate{ index_ets = IndexEts }) ->
     MsgLocation = index_lookup_positive_ref_count(IndexEts, MsgId),
@@ -1452,13 +1544,26 @@ should_mask_action(CRef, MsgId, #msstate{
 
 -define(MAX_BUFFER_SIZE, 1048576). %% 1MB.
 
+%% Writes always produce v2 (release N onward): writer_open/writer_recover
+%% are only ever reached for the current write file, which is always v2
+%% (see open_current_file/5, which forces a roll away from any v1 current
+%% file before either is ever called).
 writer_open(Dir, Num) ->
-    {ok, Fd} = file:open(form_filename(Dir, filenum_to_name(Num)),
-                         [append, binary, raw]),
+    {ok, Fd} = file:open(form_filename(Dir, filenum_to_name(Num, none)),
+                         [read, write, binary, raw]),
+    %% Truncate first: writer_open/2 is only ever called on a file with no
+    %% valid message data yet, so discarding whatever is already there is
+    %% always safe.
+    {ok, 0} = file:position(Fd, bof),
+    ok = file:truncate(Fd),
+    ok = file:write(Fd, v2_file_header()),
     {ok, #writer{fd = Fd, buffer = prim_buffer:new()}}.
 
+v2_file_header() ->
+    <<?V2_MAGIC:32, ?V2_VERSION:8, 0:(8 * (?V2_HEADER_SIZE - 5))>>.
+
 writer_recover(Dir, Num, Offset) ->
-    {ok, Fd} = file:open(form_filename(Dir, filenum_to_name(Num)),
+    {ok, Fd} = file:open(form_filename(Dir, filenum_to_name(Num, none)),
                          [read, write, binary, raw]),
     {ok, Offset} = file:position(Fd, Offset),
     ok = file:truncate(Fd),
@@ -1466,13 +1571,13 @@ writer_recover(Dir, Num, Offset) ->
 
 writer_append(#writer{buffer = Buffer}, MsgId, MsgBodyBin) ->
     MsgBodyBinSize = byte_size(MsgBodyBin),
-    EntrySize = MsgBodyBinSize + 16, %% Size of MsgId + MsgBodyBin.
+    %% Type:8 + Size:32 + MsgId:128 + Body.
+    TotalSize = MsgBodyBinSize + 21,
     %% We send an iovec to the buffer instead of building a binary.
     prim_buffer:write(Buffer, [
-        <<EntrySize:64>>,
+        <<?REC_MESSAGE:8, TotalSize:32>>,
         MsgId,
-        MsgBodyBin,
-        <<255>> %% OK marker.
+        MsgBodyBin
     ]),
     Res = case prim_buffer:size(Buffer) of
         Size when Size >= ?MAX_BUFFER_SIZE ->
@@ -1480,7 +1585,7 @@ writer_append(#writer{buffer = Buffer}, MsgId, MsgBodyBin) ->
         _ ->
             ok
     end,
-    {Res, EntrySize + 9}. %% EntrySize + size field + OK marker.
+    {Res, TotalSize}.
 
 %% Note: the message store no longer fsyncs; it only flushes data
 %% to disk. This is in line with classic queues v2 behavior.
@@ -1498,14 +1603,13 @@ writer_flush(#writer{fd = Fd, buffer = Buffer}) ->
 %% This is basically the same as writer_append except no buffering.
 writer_direct_write(#writer{fd = Fd}, MsgId, MsgBodyBin) ->
     MsgBodyBinSize = byte_size(MsgBodyBin),
-    EntrySize = MsgBodyBinSize + 16, %% Size of MsgId + MsgBodyBin.
+    TotalSize = MsgBodyBinSize + 21,
     ok = file:write(Fd, [
-        <<EntrySize:64>>,
+        <<?REC_MESSAGE:8, TotalSize:32>>,
         MsgId,
-        MsgBodyBin,
-        <<255>> %% OK marker.
+        MsgBodyBin
     ]),
-    EntrySize + 9.
+    TotalSize.
 
 writer_close(#writer{fd = Fd}) ->
     file:close(Fd).
@@ -1520,13 +1624,32 @@ mark_handle_closed(FileHandlesEts, File, Ref) ->
 
 form_filename(Dir, Name) -> filename:join(Dir, Name).
 
-filenum_to_name(File) -> integer_to_list(File) ++ ?FILE_EXTENSION.
+%% Format is determined solely by the file number relative to the
+%% store's last_v1_file boundary: writes always produce v2 from this
+%% release onward, so any file above the boundary (or every file, when
+%% the store has no v1 files at all) is v2.
+file_format(_File, none)                       -> v2;
+file_format(File,  LastV1) when File =< LastV1 -> v1;
+file_format(_,     _)                          -> v2.
+
+%% Passing 'none' as LastV1File forces v2 regardless of File. This is
+%% used at every site that is only ever writing/creating a brand new
+%% file, since new files are always v2.
+filenum_to_name(File, LastV1File) ->
+    case file_format(File, LastV1File) of
+        v1 -> integer_to_list(File) ++ ?FILE_EXTENSION_V1;
+        v2 -> integer_to_list(File) ++ ?FILE_EXTENSION_V2
+    end.
 
 filename_to_num(FileName) -> list_to_integer(filename:rootname(FileName)).
 
-list_sorted_filenames(Dir, Ext) ->
-    lists:sort(fun (A, B) -> filename_to_num(A) < filename_to_num(B) end,
-               filelib:wildcard("*" ++ Ext, Dir)).
+%% Combined, numerically sorted file numbers across both formats. A
+%% given file number is only ever one format, so a plain numeric sort
+%% of the union is enough; no need to sort per-extension first.
+list_sorted_file_numbers(Dir) ->
+    lists:sort([filename_to_num(FileName) ||
+                   FileName <- filelib:wildcard("*" ++ ?FILE_EXTENSION_V1, Dir) ++
+                               filelib:wildcard("*" ++ ?FILE_EXTENSION_V2, Dir)]).
 
 %%----------------------------------------------------------------------------
 %% file scanning
@@ -1535,16 +1658,32 @@ list_sorted_filenames(Dir, Ext) ->
 -define(SCAN_BLOCK_SIZE, 4194304). %% 4MB
 
 %% Exported as a salvage tool. Not as accurate as node recovery
-%% because it doesn't have the queue index.
+%% because it doesn't have the queue index. The format is inferred
+%% from the file extension since salvage callers do not have a
+%% last_v1_file boundary to consult.
 scan_file_for_valid_messages(Path) ->
     scan_file_for_valid_messages(Path, fun(Obj) -> {valid, Obj} end).
 
 scan_file_for_valid_messages(Path, Fun) ->
+    scan_file_for_valid_messages(format_from_extension(Path), Path, Fun).
+
+format_from_extension(Path) ->
+    case filename:extension(Path) of
+        ?FILE_EXTENSION_V2 -> v2;
+        _                  -> v1
+    end.
+
+scan_file_for_valid_messages(v1, Path, Fun) ->
+    scan_v1_file_for_valid_messages(Path, Fun);
+scan_file_for_valid_messages(v2, Path, Fun) ->
+    scan_v2_file_for_valid_messages(Path, Fun).
+
+scan_v1_file_for_valid_messages(Path, Fun) ->
     case file:open(Path, [read, binary, raw]) of
         {ok, Fd} ->
             {ok, FileSize} = file:position(Fd, eof),
             {ok, _} = file:position(Fd, bof),
-            Messages = scan(<<>>, Fd, Fun, 0, FileSize, #{}, []),
+            Messages = scan_v1(<<>>, Fd, Fun, 0, FileSize, #{}, []),
             ok = file:close(Fd),
             {ok, Messages};
         {error, enoent} ->
@@ -1555,7 +1694,7 @@ scan_file_for_valid_messages(Path, Fun) ->
                      Reason}}
     end.
 
-scan(Buffer, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+scan_v1(Buffer, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
     case file:read(Fd, ?SCAN_BLOCK_SIZE) of
         eof ->
             Acc;
@@ -1564,11 +1703,11 @@ scan(Buffer, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
                 <<>> -> Data0;
                 _ -> <<Buffer/binary, Data0/binary>>
             end,
-            scan_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
+            scan_v1_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
     end.
 
 %% Message might have been found.
-scan_data(<<Size:64, MsgIdAndMsg:Size/binary, 255, Rest/bits>> = Data,
+scan_v1_data(<<Size:64, MsgIdAndMsg:Size/binary, 255, Rest/bits>> = Data,
           Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
           when Size >= 16 ->
     <<MsgIdInt:128, _/bits>> = MsgIdAndMsg,
@@ -1577,20 +1716,20 @@ scan_data(<<Size:64, MsgIdAndMsg:Size/binary, 255, Rest/bits>> = Data,
         %% a remnant from a previous compaction, but it might
         %% simply be a coincidence. Try the next byte.
         #{MsgIdInt := true} ->
-            scan_next_byte(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
+            scan_v1_next_byte(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
         %% Data looks to be a message.
         _ ->
             TotalSize = Size + 9,
             case check_msg(Fun, MsgIdInt, TotalSize, Offset, Acc) of
                 {continue, NewAcc} ->
-                    scan_data(Rest, Fd, Fun, Offset + TotalSize, FileSize,
+                    scan_v1_data(Rest, Fd, Fun, Offset + TotalSize, FileSize,
                               MsgIdsFound#{MsgIdInt => true}, NewAcc);
                 try_next_byte ->
-                    scan_next_byte(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
+                    scan_v1_next_byte(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
             end
     end;
 %% Large message alone in its own file
-scan_data(<<Size:64, MsgIdInt:128, _Rest/bits>> = Data, Fd, Fun, Offset, FileSize, _MsgIdsFound, _Acc)
+scan_v1_data(<<Size:64, MsgIdInt:128, _Rest/bits>> = Data, Fd, Fun, Offset, FileSize, _MsgIdsFound, _Acc)
   when Offset == 0,
        FileSize == Size + 9 ->
     {ok, CurrentPos} = file:position(Fd, cur),
@@ -1602,26 +1741,152 @@ scan_data(<<Size:64, MsgIdInt:128, _Rest/bits>> = Data, Fd, Fun, Offset, FileSiz
                     NewAcc;
                 try_next_byte ->
                     {ok, _} = file:position(Fd, CurrentPos),
-                    scan_next_byte(Data, Fd, Fun, Offset, FileSize, #{}, [])
+                    scan_v1_next_byte(Data, Fd, Fun, Offset, FileSize, #{}, [])
             end;
         _ ->
             %% Wrong end marker
             {ok, _} = file:position(Fd, CurrentPos),
-            scan_next_byte(Data, Fd, Fun, Offset, FileSize, #{}, [])
+            scan_v1_next_byte(Data, Fd, Fun, Offset, FileSize, #{}, [])
     end;
 %% This might be the start of a message.
-scan_data(<<Size:64, Rest/bits>> = Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
+scan_v1_data(<<Size:64, Rest/bits>> = Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
           when byte_size(Rest) < Size + 1, Size + 9 =< FileSize - Offset ->
-    scan(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
-scan_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
+    scan_v1(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
+scan_v1_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
           when byte_size(Data) < 8 ->
-    scan(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
+    scan_v1(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
 %% This is definitely not a message. Try the next byte.
-scan_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
-    scan_next_byte(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc).
+scan_v1_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    scan_v1_next_byte(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc).
 
-scan_next_byte(<<_, Rest/bits>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
-    scan_data(Rest, Fd, Fun, Offset + 1, FileSize, MsgIdsFound, Acc).
+scan_v1_next_byte(<<_, Rest/bits>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    scan_v1_data(Rest, Fd, Fun, Offset + 1, FileSize, MsgIdsFound, Acc).
+
+%%----------------------------------------------------------------------------
+%% file scanning - v2
+%%----------------------------------------------------------------------------
+%%
+%% Unlike v1, records are typed and self-describing, so once Type/Size
+%% validate there is no ambiguity about whether we found real data: we
+%% always advance by the full record size, we never byte-shift. Holes
+%% (both HOLE and the bounded run of at most 4 SMALL_HOLEs that replace
+%% a HOLE below the 5-byte minimum) are skipped without interpreting
+%% their contents. A HOLE larger than what's currently buffered is
+%% skipped via file:position/2 rather than read, so scanning cost does
+%% not scale with the size of the hole. Only a genuinely unrecognised
+%% Type byte (corruption unrelated to a simple torn write) crashes;
+%% a record whose Size does not fit within the file is treated as a
+%% torn last write and the remainder of the file is discarded, exactly
+%% as in v1.
+
+scan_v2_file_for_valid_messages(Path, Fun) ->
+    case file:open(Path, [read, binary, raw]) of
+        {ok, Fd} ->
+            {ok, FileSize} = file:position(Fd, eof),
+            Messages = case FileSize < ?V2_HEADER_SIZE of
+                true ->
+                    %% Not even a complete header: nothing recoverable.
+                    [];
+                false ->
+                    {ok, _} = file:position(Fd, ?V2_HEADER_SIZE),
+                    scan_v2(<<>>, Fd, Fun, ?V2_HEADER_SIZE, FileSize, #{}, [])
+            end,
+            ok = file:close(Fd),
+            {ok, Messages};
+        {error, enoent} ->
+            {ok, []};
+        {error, Reason} ->
+            {error, {unable_to_scan_file,
+                     filename:basename(Path),
+                     Reason}}
+    end.
+
+scan_v2(Buffer, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    case file:read(Fd, ?SCAN_BLOCK_SIZE) of
+        eof ->
+            Acc;
+        {ok, Data0} ->
+            Data = case Buffer of
+                <<>> -> Data0;
+                _ -> <<Buffer/binary, Data0/binary>>
+            end,
+            scan_v2_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
+    end.
+
+%% Runs of SMALL_HOLE are bounded to at most 4 bytes by construction
+%% (see write_hole/3), so skipping one byte at a time here is still O(1).
+scan_v2_data(<<?REC_SMALL_HOLE:8, Rest/bits>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    scan_v2_data(Rest, Fd, Fun, Offset + 1, FileSize, MsgIdsFound, Acc);
+
+%% A HOLE record with a size that does not fit the type's minimum is
+%% corruption, not a torn write (a torn write cannot fully flush a
+%% valid 5-byte HOLE header with a bogus size field).
+scan_v2_data(<<?REC_HOLE:8, Size:32, _/bits>>, _Fd, _Fun, Offset, _FileSize, _MsgIdsFound, _Acc)
+        when Size < 5 ->
+    error({rabbit_msg_store_v2_scan, invalid_hole_size, Size, Offset});
+scan_v2_data(<<?REC_HOLE:8, Size:32, Rest0/bits>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    case Offset + Size > FileSize of
+        true ->
+            Acc;
+        false ->
+            InnerSize = Size - 5,
+            case Rest0 of
+                <<_Inner:InnerSize/binary, Rest/bits>> ->
+                    scan_v2_data(Rest, Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc);
+                _ ->
+                    {ok, _} = file:position(Fd, Offset + Size),
+                    scan_v2(<<>>, Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc)
+            end
+    end;
+scan_v2_data(<<?REC_HOLE:8, _/bits>> = Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    %% Type byte seen but the 4-byte size field isn't fully buffered yet.
+    scan_v2(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
+
+scan_v2_data(<<?REC_MESSAGE:8, Size:32, _/bits>>, _Fd, _Fun, Offset, _FileSize, _MsgIdsFound, _Acc)
+        when Size < 21 ->
+    error({rabbit_msg_store_v2_scan, invalid_message_size, Size, Offset});
+scan_v2_data(<<?REC_MESSAGE:8, Size:32, Rest0/bits>> = Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    case Offset + Size > FileSize of
+        true ->
+            Acc;
+        false ->
+            %% MsgId (16 bytes) is included below; this is the body only.
+            PayloadLen = Size - 21,
+            case Rest0 of
+                <<MsgIdInt:128, _Body:PayloadLen/binary, Rest/bits>> ->
+                    case MsgIdsFound of
+                        %% Remnant of a crash mid-compaction: the same
+                        %% message exists at an earlier (and later, here)
+                        %% offset. Keep the earlier copy, matching v1.
+                        #{MsgIdInt := true} ->
+                            scan_v2_data(Rest, Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc);
+                        _ ->
+                            case check_msg(Fun, MsgIdInt, Size, Offset, Acc) of
+                                {continue, NewAcc} ->
+                                    scan_v2_data(Rest, Fd, Fun, Offset + Size, FileSize,
+                                                 MsgIdsFound#{MsgIdInt => true}, NewAcc);
+                                %% Unlike v1, a record that Fun rejects (e.g.
+                                %% superseded elsewhere) is still known-good
+                                %% data once Type/Size validate, not
+                                %% suspected corruption.
+                                try_next_byte ->
+                                    scan_v2_data(Rest, Fd, Fun, Offset + Size, FileSize,
+                                                 MsgIdsFound#{MsgIdInt => true}, Acc)
+                            end
+                    end;
+                _ ->
+                    %% Not enough buffered yet; read more.
+                    scan_v2(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
+            end
+    end;
+scan_v2_data(<<?REC_MESSAGE:8, _/bits>> = Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    scan_v2(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
+
+scan_v2_data(<<>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    scan_v2(<<>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc);
+
+scan_v2_data(<<Type:8, _/bits>>, _Fd, _Fun, Offset, _FileSize, _MsgIdsFound, _Acc) ->
+    error({rabbit_msg_store_v2_scan, unrecognised_record_type, Type, Offset}).
 
 check_msg(Fun, MsgIdInt, TotalSize, Offset, Acc) ->
     %% Avoid sub-binary construction.
@@ -1726,31 +1991,49 @@ index_terminate(IndexEts, Dir) ->
 %%----------------------------------------------------------------------------
 
 recover_index_and_client_refs(_Recover, undefined, Dir, _Name) ->
-    {false, index_new(Dir), []};
+    %% Transient: the directory was just recursively deleted and recreated
+    %% empty, so there cannot be any v1 files.
+    {false, index_new(Dir), [], none};
 recover_index_and_client_refs(false, _ClientRefs, Dir, Name) ->
     ?LOG_WARNING("Message store ~tp: rebuilding indices from scratch", [Name]),
-    {false, index_new(Dir), []};
+    {false, index_new(Dir), [], scan_for_last_v1_file(Dir)};
 recover_index_and_client_refs(true, ClientRefs, Dir, Name) ->
     Fresh = fun (ErrorMsg, ErrorArgs) ->
                     ?LOG_WARNING("Message store ~tp : " ++ ErrorMsg ++ "~n"
                                        "rebuilding indices from scratch",
                                        [Name | ErrorArgs]),
-                    {false, index_new(Dir), []}
+                    {false, index_new(Dir), [], scan_for_last_v1_file(Dir)}
             end,
     case read_recovery_terms(Dir) of
         {false, Error} ->
             Fresh("failed to read recovery terms: ~tp", [Error]);
         {true, Terms} ->
+            %% A pre-v2 clean.dot has no last_v1_file term at all: that must
+            %% fall back to a disk scan, not silently default to 'none',
+            %% otherwise every pre-existing .rdq file would be misread as v2
+            %% immediately after an upgrade.
+            LastV1File = case proplists:lookup(last_v1_file, Terms) of
+                {last_v1_file, V} -> V;
+                none              -> scan_for_last_v1_file(Dir)
+            end,
             RecClientRefs = proplists:get_value(client_refs, Terms, []),
             case lists:sort(ClientRefs) =:= lists:sort(RecClientRefs) of
                 true  -> case index_recover(Dir) of
                              {ok, IndexEts} ->
-                                 {true, IndexEts, ClientRefs};
+                                 {true, IndexEts, ClientRefs, LastV1File};
                              {error, Error} ->
                                  Fresh("failed to recover index: ~tp", [Error])
                          end;
                 false -> Fresh("recovery terms differ from present", [])
             end
+    end.
+
+%% Ground truth for the v1/v2 boundary when it cannot be trusted from
+%% persisted terms (dirty recovery).
+scan_for_last_v1_file(Dir) ->
+    case filelib:wildcard("*" ++ ?FILE_EXTENSION_V1, Dir) of
+        []    -> none;
+        Files -> lists:max([filename_to_num(F) || F <- Files])
     end.
 
 store_recovery_terms(Terms, Dir) ->
@@ -1816,8 +2099,7 @@ build_index(false, {MsgRefDeltaGen, MsgRefDeltaGenInit},
     ok = count_msg_refs(MsgRefDeltaGen, MsgRefDeltaGenInit, State),
     ?LOG_DEBUG("Done rebuilding message refcount", []),
     {ok, Pid} = gatherer:start_link(),
-    case [filename_to_num(FileName) ||
-             FileName <- list_sorted_filenames(Dir, ?FILE_EXTENSION)] of
+    case list_sorted_file_numbers(Dir) of
         []     -> rebuild_index(Pid, [State #msstate.current_file],
                                 State);
         Files  -> {Offset, State1} = rebuild_index(Pid, Files, State),
@@ -1825,15 +2107,17 @@ build_index(false, {MsgRefDeltaGen, MsgRefDeltaGenInit},
                                        State1, Files)}
     end.
 
-build_index_worker(Gatherer, #msstate { index_ets = IndexEts, dir = Dir },
+build_index_worker(Gatherer, #msstate { index_ets = IndexEts, dir = Dir,
+                                        last_v1_file = LastV1File },
                    File, Files) ->
-    Path = form_filename(Dir, filenum_to_name(File)),
+    Format = file_format(File, LastV1File),
+    Path = form_filename(Dir, filenum_to_name(File, LastV1File)),
     ?LOG_DEBUG("Rebuilding message location index from ~ts (~B file(s) remaining)",
                      [Path, length(Files)]),
     %% The scan function already dealt with duplicate messages
     %% within the file, and only returns valid messages (we do
     %% the index lookup in the fun). But we get messages in reverse order.
-    {ok, Messages} = scan_file_for_valid_messages(Path,
+    {ok, Messages} = scan_file_for_valid_messages(Format, Path,
         fun (Obj = {MsgId, TotalSize, Offset}) ->
             %% Fan-out may result in the same message data in multiple
             %% files so we have to guard against it.
@@ -1851,8 +2135,15 @@ build_index_worker(Gatherer, #msstate { index_ets = IndexEts, dir = Dir },
     %% Any file may have rubbish at the end of it that we will want truncated.
     %% Note that the last message in the file is the first in the list.
     FileSize = case Messages of
+        %% A v2 file always has at least its header even when it holds no
+        %% (or no longer any) valid messages; a v1 file with no messages
+        %% genuinely has nothing on disk. Getting this wrong for v2 would
+        %% let a later truncate/recover destroy the header.
         [] ->
-            0;
+            case Format of
+                v1 -> 0;
+                v2 -> ?V2_HEADER_SIZE
+            end;
         [{_, TotalSize, Offset}|_] ->
             Offset + TotalSize
     end,
@@ -2011,24 +2302,39 @@ compact_file(File, FileSize,
              State = #gc_state { index_ets        = IndexEts,
                                  file_summary_ets = FileSummaryEts,
                                  dir              = Dir,
-                                 msg_store        = Server }) ->
+                                 msg_store        = Server,
+                                 last_v1_file     = LastV1File }) ->
+    Format = file_format(File, LastV1File),
     %% Get metadata about the file. Will be used to calculate
     %% how much data was reclaimed as a result of compaction.
     [#file_summary{file_size = FileSize}] = ets:lookup(FileSummaryEts, File),
     %% Open the file.
-    FileName = filenum_to_name(File),
+    FileName = filenum_to_name(File, LastV1File),
     {ok, Fd} = file:open(form_filename(Dir, FileName), [read, write, binary, raw]),
     %% Load the messages. It's possible to get 0 messages here;
     %% that's OK. That means we have little to do as the file is
     %% about to be deleted.
-    Messages = scan_and_vacuum_message_file(File, State),
+    Messages = scan_and_vacuum_message_file(Format, File, State),
     %% Blank holes. We must do this first otherwise the file is left
     %% with data that may confuse the code (for example data that looks
     %% like a message, isn't a message, but spans over a real message).
     %% We blank more than is likely required but better safe than sorry.
-    blank_holes_in_file(Fd, Messages),
+    blank_holes_in_file(Format, Fd, Messages),
     %% Compact the file.
-    {ok, TruncateSize, IndexUpdates} = do_compact_file(Fd, 0, Messages, lists:reverse(Messages), []),
+    StartOffset = compact_start_offset(Format),
+    {ok, TruncateSize, IndexUpdates} = do_compact_file(Fd, StartOffset, Messages, lists:reverse(Messages), []),
+    %% do_compact_file/5 only ever pwrites message bytes: when it moves an
+    %% end message into a hole that the message doesn't exactly fill (the
+    %% common case), whatever is left of that hole is now unmarked,
+    %% arbitrary bytes rather than a HOLE/SMALL_HOLE record. v1's scanner
+    %% tolerates that (it byte-shifts through anything that doesn't look
+    %% like a message), but v2's does not by design, so leaving it would
+    %% make the next scan of this file (recovery, salvage, or another
+    %% compaction) crash on an unrecognised record type.
+    case Format of
+        v2 -> rewrite_holes_after_compaction(Fd, Messages, IndexUpdates);
+        v1 -> ok
+    end,
     %% Sync and close the file.
     ok = file:sync(Fd),
     ok = file:close(Fd),
@@ -2056,12 +2362,13 @@ compact_file(File, FileSize,
     %% index data and so truncation is safe to do even if there are new
     %% readers. We do not need to lock the file for truncation.
     %%
-    %% It's possible that after we compact we end up with a TruncateSize of 0.
-    %% In that case we don't schedule a truncation and will let the message
-    %% store ask the GC process to delete the file.
-    case TruncateSize of
-        0 -> ok;
-        _ -> rabbit_msg_store_gc:truncate(self(), File, TruncateSize, ThresholdTimestamp)
+    %% It's possible that after we compact we end up with a TruncateSize that
+    %% still has no valid data (0 for v1, or just the header for v2). In that
+    %% case we don't schedule a truncation and will let the message store ask
+    %% the GC process to delete the file.
+    case TruncateSize =< StartOffset of
+        true  -> ok;
+        false -> rabbit_msg_store_gc:truncate(self(), File, TruncateSize, ThresholdTimestamp)
     end,
     %% Force a GC because we had to read data into memory to move it within
     %% the file and we don't want to keep it around. The GC process will also
@@ -2070,16 +2377,35 @@ compact_file(File, FileSize,
     garbage_collect(),
     ok.
 
+%% Messages is sorted by descending offset (scan_and_vacuum_message_file
+%% returns end-of-file first); apply the moves recorded in IndexUpdates
+%% to get each surviving message's final offset, then sort ascending so
+%% blank_holes_in_file_v2/1 can walk consecutive pairs and mark whatever
+%% gaps remain between them.
+rewrite_holes_after_compaction(Fd, Messages, IndexUpdates) ->
+    FinalMessages = lists:keysort(#msg_location.offset,
+        [case lists:keyfind(MsgId, 1, IndexUpdates) of
+             {MsgId, NewOffset} -> M#msg_location{ offset = NewOffset };
+             false              -> M
+         end || M = #msg_location{ msg_id = MsgId } <- Messages]),
+    blank_holes_in_file_v2(Fd, FinalMessages).
+
+compact_start_offset(v1) -> 0;
+compact_start_offset(v2) -> ?V2_HEADER_SIZE.
+
+blank_holes_in_file(v1, Fd, Messages) -> blank_holes_in_file_v1(Fd, Messages);
+blank_holes_in_file(v2, Fd, Messages) -> blank_holes_in_file_v2(Fd, Messages).
+
 %% We must special case the blanking of the beginning of the file.
-blank_holes_in_file(Fd, [#msg_location{ offset = Offset }|Tail])
+blank_holes_in_file_v1(Fd, [#msg_location{ offset = Offset }|Tail])
         when Offset =/= 0 ->
     Bytes = <<0:Offset/unit:8>>,
     ok = file:pwrite(Fd, 0, Bytes),
-    blank_holes_in_file1(Fd, Tail);
-blank_holes_in_file(Fd, Messages) ->
-    blank_holes_in_file1(Fd, Messages).
+    blank_holes_in_file_v1_1(Fd, Tail);
+blank_holes_in_file_v1(Fd, Messages) ->
+    blank_holes_in_file_v1_1(Fd, Messages).
 
-blank_holes_in_file1(Fd, [
+blank_holes_in_file_v1_1(Fd, [
             #msg_location{ offset = OneOffset, total_size = OneSize },
             #msg_location{ offset = TwoOffset } = Two
         |Tail]) when OneOffset + OneSize < TwoOffset ->
@@ -2087,14 +2413,49 @@ blank_holes_in_file1(Fd, [
     Size = TwoOffset - Offset,
     Bytes = <<0:Size/unit:8>>,
     ok = file:pwrite(Fd, Offset, Bytes),
-    blank_holes_in_file1(Fd, [Two|Tail]);
+    blank_holes_in_file_v1_1(Fd, [Two|Tail]);
 %% We either have only one message left, or contiguous messages.
-blank_holes_in_file1(Fd, [_|Tail]) ->
-    blank_holes_in_file1(Fd, Tail);
+blank_holes_in_file_v1_1(Fd, [_|Tail]) ->
+    blank_holes_in_file_v1_1(Fd, Tail);
 %% No need to blank the hole past the last message as we will
 %% not write there (no confusion possible) and truncate afterwards.
-blank_holes_in_file1(_, []) ->
+blank_holes_in_file_v1_1(_, []) ->
     ok.
+
+%% Same shape as the v1 variant above, except gaps become explicit
+%% HOLE/SMALL_HOLE records instead of being zero-filled, and the gap
+%% before the first message (if any) starts right after the header,
+%% never at byte 0 (which must never be touched: that's where the
+%% MAGIC/VERSION header lives).
+blank_holes_in_file_v2(Fd, [#msg_location{ offset = Offset }|Tail])
+        when Offset =/= ?V2_HEADER_SIZE ->
+    ok = write_hole(Fd, ?V2_HEADER_SIZE, Offset - ?V2_HEADER_SIZE),
+    blank_holes_in_file_v2_1(Fd, Tail);
+blank_holes_in_file_v2(Fd, Messages) ->
+    blank_holes_in_file_v2_1(Fd, Messages).
+
+blank_holes_in_file_v2_1(Fd, [
+            #msg_location{ offset = OneOffset, total_size = OneSize },
+            #msg_location{ offset = TwoOffset } = Two
+        |Tail]) when OneOffset + OneSize < TwoOffset ->
+    Offset = OneOffset + OneSize,
+    ok = write_hole(Fd, Offset, TwoOffset - Offset),
+    blank_holes_in_file_v2_1(Fd, [Two|Tail]);
+blank_holes_in_file_v2_1(Fd, [_|Tail]) ->
+    blank_holes_in_file_v2_1(Fd, Tail);
+blank_holes_in_file_v2_1(_, []) ->
+    ok.
+
+%% gap_size == 0  -> nothing
+%% gap_size <  5  -> 1..4 SMALL_HOLE bytes
+%% gap_size >= 5  -> one HOLE record; inner bytes are left untouched,
+%%                   the scanner skips them without reading them.
+write_hole(_Fd, _Offset, 0) ->
+    ok;
+write_hole(Fd, Offset, Size) when Size < 5 ->
+    ok = file:pwrite(Fd, Offset, binary:copy(<<?REC_SMALL_HOLE:8>>, Size));
+write_hole(Fd, Offset, Size) ->
+    ok = file:pwrite(Fd, Offset, <<?REC_HOLE:8, Size:32>>).
 
 %% If the message at the end fits into the hole we have found, we copy it there.
 %% We will do the ets:updates after the data is synced to disk.
@@ -2135,6 +2496,7 @@ do_compact_file(_, Offset, _, [], IndexAcc) ->
 
 truncate_file(File, Size, ThresholdTimestamp, #gc_state{ file_summary_ets = FileSummaryEts,
                                                          file_handles_ets = FileHandlesEts,
+                                                         last_v1_file     = LastV1File,
                                                          dir = Dir }) ->
     %% We must first check that the file still exists because the store GC process
     %% may have been asked to delete the file during compaction, before truncate
@@ -2150,7 +2512,7 @@ truncate_file(File, Size, ThresholdTimestamp, #gc_state{ file_summary_ets = File
                                      [File]),
                     defer;
                 _ ->
-                    FileName = filenum_to_name(File),
+                    FileName = filenum_to_name(File, LastV1File),
                     {ok, Fd} = file:open(form_filename(Dir, FileName), [read, write, binary, raw]),
                     {ok, _} = file:position(Fd, Size),
                     ok = file:truncate(Fd),
@@ -2166,6 +2528,7 @@ truncate_file(File, Size, ThresholdTimestamp, #gc_state{ file_summary_ets = File
 
 delete_file(File, State = #gc_state { file_summary_ets = FileSummaryEts,
                                       file_handles_ets = FileHandlesEts,
+                                      last_v1_file     = LastV1File,
                                       dir              = Dir }) ->
     case ets:match_object(FileHandlesEts, {{'_', File}, '_'}, 1) of
         {[_|_], _Cont} ->
@@ -2175,17 +2538,19 @@ delete_file(File, State = #gc_state { file_summary_ets = FileSummaryEts,
         _ ->
             [#file_summary{ valid_total_size = 0,
                             file_size = FileSize }] = ets:lookup(FileSummaryEts, File),
-            [] = scan_and_vacuum_message_file(File, State),
-            ok = file:delete(form_filename(Dir, filenum_to_name(File))),
+            [] = scan_and_vacuum_message_file(file_format(File, LastV1File), File, State),
+            ok = file:delete(form_filename(Dir, filenum_to_name(File, LastV1File))),
             true = ets:delete(FileSummaryEts, File),
             ?LOG_DEBUG("Deleted empty file number ~tp; reclaimed ~tp bytes", [File, FileSize]),
             ok
     end.
 
-scan_and_vacuum_message_file(File, #gc_state{ index_ets = IndexEts, dir = Dir }) ->
+scan_and_vacuum_message_file(Format, File, #gc_state{ index_ets    = IndexEts,
+                                                       last_v1_file = LastV1File,
+                                                       dir          = Dir }) ->
     %% Messages here will be end-of-file at start-of-list
-    Path = form_filename(Dir, filenum_to_name(File)),
-    {ok, Messages} = scan_file_for_valid_messages(Path,
+    Path = form_filename(Dir, filenum_to_name(File, LastV1File)),
+    {ok, Messages} = scan_file_for_valid_messages(Format, Path,
         fun ({MsgId, TotalSize, Offset}) ->
             case index_lookup(IndexEts, MsgId) of
                 #msg_location { file = File, total_size = TotalSize,
