@@ -2306,7 +2306,10 @@ compact_file(File, FileSize,
     %% that's OK. That means we have little to do as the file is
     %% about to be deleted.
     Messages = scan_and_vacuum_message_file(Format, File, State),
-    StartOffset = compact_start_offset(Format),
+    StartOffset = case Format of
+        v1 -> 0;
+        v2 -> ?V2_HEADER_SIZE
+    end,
     {ok, TruncateSize, IndexUpdates} = case Format of
         v1 ->
             %% v1 has no typed hole record to fall back on, so leftover
@@ -2370,9 +2373,6 @@ compact_file(File, FileSize,
     %% @todo Make it not use gen_server2? Doesn't look useful.
     garbage_collect(),
     ok.
-
-compact_start_offset(v1) -> 0;
-compact_start_offset(v2) -> ?V2_HEADER_SIZE.
 
 %% We must special case the blanking of the beginning of the file.
 blank_holes_in_file_v1(Fd, [#msg_location{ offset = Offset }|Tail])
