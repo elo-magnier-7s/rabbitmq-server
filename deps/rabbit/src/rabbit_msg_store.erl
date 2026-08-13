@@ -2318,18 +2318,6 @@ compact_file(File, FileSize,
             blank_holes_in_file_v1(Fd, Messages),
             do_compact_file_v1(Fd, StartOffset, Messages, lists:reverse(Messages), []);
         v2 ->
-            %% We decide the whole compaction plan first, as pure data,
-            %% then write it. This way nothing is ever written based on
-            %% information that a later part of the plan could still
-            %% invalidate. Every move writes its message together with
-            %% a hole record for whatever's left of the space it moved
-            %% into, in one pwrite, so the file is always fully valid
-            %% and scannable at every point during compaction: a crash
-            %% never leaves an unmarked, ambiguous gap for the next scan
-            %% (this one, recovery, or the salvage tool) to trip over.
-            %% Messages we leave in place are untouched, including
-            %% whatever follows them: we haven't broken anything there,
-            %% so there is nothing for us to mark.
             do_compact_file_v2(Fd, StartOffset, Messages)
     end,
     %% Sync and close the file.
@@ -2453,6 +2441,18 @@ hole_bytes(Size) when Size < 5 ->
 hole_bytes(Size) ->
     <<?REC_HOLE:8, Size:32, 0:(Size - 5)/unit:8>>.
 
+%% We decide the whole compaction plan first, as pure data,
+%% then write it. This way nothing is ever written based on
+%% information that a later part of the plan could still
+%% invalidate. Every move writes its message together with
+%% a hole record for whatever's left of the space it moved
+%% into, in one pwrite, so the file is always fully valid
+%% and scannable at every point during compaction: a crash
+%% never leaves an unmarked, ambiguous gap for the next scan
+%% (this one, recovery, or the salvage tool) to trip over.
+%% Messages we leave in place are untouched, including
+%% whatever follows them: we haven't broken anything there,
+%% so there is nothing for us to mark.
 do_compact_file_v2(Fd, StartOffset, Messages) ->
     {Plan, TruncateSize} = plan_compact_file_v2(StartOffset, Messages, lists:reverse(Messages), []),
     IndexUpdates = write_compact_file_v2(Fd, Plan),
