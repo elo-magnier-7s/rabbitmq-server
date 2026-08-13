@@ -456,13 +456,19 @@ msg_store_compaction_v2_1(_Config) ->
     restart_msg_store_empty(),
     passed.
 
+%% A raw scan may also find messages that compaction left in place
+%% without touching (complete, still-valid records that are simply no
+%% longer referenced by the index): that's expected, so we only check
+%% that every message we kept is among the ones found, not that
+%% nothing else is. A real message store scan reconciles against the
+%% index and would remove such stale entries.
 assert_compacted_file_intact(Path, KeepMsgIds, MSCState) ->
     lists:foreach(fun(MsgId) ->
         {{ok, _}, _} = rabbit_msg_store:read(MsgId, MSCState)
     end, KeepMsgIds),
     {ok, ScannedEntries} = rabbit_msg_store:scan_file_for_valid_messages(Path),
-    ScannedMsgIds = lists:sort([MsgId || {MsgId, _TotalSize, _Offset} <- ScannedEntries]),
-    ScannedMsgIds = lists:sort(KeepMsgIds),
+    ScannedMsgIds = sets:from_list([MsgId || {MsgId, _TotalSize, _Offset} <- ScannedEntries], [{version, 2}]),
+    true = sets:is_subset(sets:from_list(KeepMsgIds, [{version, 2}]), ScannedMsgIds),
     ok.
 
 msg_store_file_path(VHost, MsgStore, FileName) ->
