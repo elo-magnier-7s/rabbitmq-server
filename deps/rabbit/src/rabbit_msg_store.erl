@@ -2124,10 +2124,12 @@ build_index_worker(Gatherer, #msstate { index_ets = IndexEts, dir = Dir,
     %% Any file may have rubbish at the end of it that we will want truncated.
     %% Note that the last message in the file is the first in the list.
     FileSize = case Messages of
+        %% A v1 file with no messages genuinely has nothing on disk.
+        %%
         %% A v2 file always has at least its header even when it holds no
-        %% (or no longer any) valid messages; a v1 file with no messages
-        %% genuinely has nothing on disk. Getting this wrong for v2 would
-        %% let a later truncate/recover destroy the header.
+        %% valid messages. This holds even for a missing/partial header:
+        %% it's either the current file (header will get rewritten and the
+        %% file truncated) or the file gets deleted.
         [] ->
             case Format of
                 v1 -> 0;
