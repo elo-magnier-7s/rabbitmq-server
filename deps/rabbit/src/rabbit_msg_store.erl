@@ -2479,7 +2479,7 @@ plan_compact_file_v2(Offset, Start = [#msg_location{ offset = StartMsgOffset }|_
         Acc)
         when EndMsgSize =< StartMsgOffset - Offset ->
     NewOffset = Offset + EndMsgSize,
-    Entry = {moved, EndMsgId, EndMsgOffset, EndMsgSize, Offset},
+    Entry = {moved, Offset, EndMsgId, EndMsgOffset, EndMsgSize},
     case StartMsgOffset of
         EndMsgOffset ->
             %% We moved the last message we could.
@@ -2491,16 +2491,15 @@ plan_compact_file_v2(Offset, Start = [#msg_location{ offset = StartMsgOffset }|_
 %% If the message didn't fit into the hole and this was the last message
 %% we could move (start and end have the same message), we leave it where
 %% it is. The truncate size is right after this last message.
-plan_compact_file_v2(_, [#msg_location{ msg_id = MsgId, offset = MsgOffset, total_size = MsgSize }|_],
+plan_compact_file_v2(_, [#msg_location{ offset = MsgOffset, total_size = MsgSize }|_],
         [#msg_location{ offset = MsgOffset }|_], Acc) ->
-    {lists:reverse([{kept, MsgId, MsgOffset, MsgSize}|Acc]), MsgOffset + MsgSize};
+    {lists:reverse([{kept, MsgOffset}|Acc]), MsgOffset + MsgSize};
 %% Regardless of where we are in the file, even if there is a small hole, if the last
 %% message can't fit it, we skip to after the hole + the next message to look for
 %% another hole, leaving this one where it is.
-plan_compact_file_v2(_, [#msg_location{ msg_id = MsgId, offset = StartMsgOffset, total_size = StartMsgSize }|StartTail],
+plan_compact_file_v2(_, [#msg_location{ offset = StartMsgOffset, total_size = StartMsgSize }|StartTail],
         End, Acc) ->
-    plan_compact_file_v2(StartMsgOffset + StartMsgSize, StartTail, End,
-        [{kept, MsgId, StartMsgOffset, StartMsgSize}|Acc]);
+    plan_compact_file_v2(StartMsgOffset + StartMsgSize, StartTail, End, [{kept, StartMsgOffset}|Acc]);
 %% We have moved or accounted for all messages in the file. Stop.
 %% The offset is the truncate size of the file.
 plan_compact_file_v2(Offset, _, [], Acc) ->
@@ -2513,23 +2512,21 @@ plan_compact_file_v2(Offset, _, [], Acc) ->
 %% the same hole (no leftover at all) or one we left in place further
 %% along (the rest of the hole). A kept message is left untouched
 %% entirely: we never overwrote anything around it, so there is
-%% nothing there for us to mark.
-write_compact_file_v2(Fd, [{moved, MsgId, OldOffset, Size, NewOffset}|Rest]) ->
+%% nothing there for us to mark. Both tuple shapes carry their offset
+%% in the same, second position, so the next entry's offset can be
+%% read with element/2 without matching out which shape it is.
+write_compact_file_v2(Fd, [{moved, NewOffset, MsgId, OldOffset, Size}|Rest]) ->
     {ok, Bytes} = file:pread(Fd, OldOffset, Size),
-    Hole = case next_offset(Rest) of
-        none -> <<>>;
-        NextOffset -> hole_bytes(NextOffset - (NewOffset + Size))
+    Hole = case Rest of
+        [Next|_] -> hole_bytes(element(2, Next) - (NewOffset + Size));
+        []       -> <<>>
     end,
     ok = file:pwrite(Fd, NewOffset, [Bytes, Hole]),
     [{MsgId, NewOffset}|write_compact_file_v2(Fd, Rest)];
-write_compact_file_v2(Fd, [{kept, _, _, _}|Rest]) ->
+write_compact_file_v2(Fd, [{kept, _}|Rest]) ->
     write_compact_file_v2(Fd, Rest);
 write_compact_file_v2(_, []) ->
     [].
-
-next_offset([{moved, _, _, _, Offset}|_]) -> Offset;
-next_offset([{kept, _, Offset, _}|_]) -> Offset;
-next_offset([]) -> none.
 
 -spec truncate_file(non_neg_integer(), non_neg_integer(), integer(), gc_state()) -> ok | defer.
 
