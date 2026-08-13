@@ -886,6 +886,9 @@ open_new_current_file(Dir, File, FileSummaryEts) ->
                         file_size        = ?V2_HEADER_SIZE,
                         locked           = false }),
     {ok, Hdl} = writer_open(Dir, File),
+    %% The file may have data that is stale and not valid
+    %% message data when recovering the current file.
+    ok = writer_truncate(Hdl),
     {File, ?V2_HEADER_SIZE, Hdl}.
 
 prioritise_call(Msg, _From, _Len, _State) ->
@@ -1537,11 +1540,6 @@ should_mask_action(CRef, MsgId, #msstate{
 writer_open(Dir, Num) ->
     {ok, Fd} = file:open(form_filename(Dir, filenum_to_name(Num, none)),
                          [read, write, binary, raw]),
-    %% Truncate first: writer_open/2 is only ever called on a file with no
-    %% valid message data yet, so discarding whatever is already there is
-    %% always safe.
-    {ok, 0} = file:position(Fd, bof),
-    ok = file:truncate(Fd),
     ok = file:write(Fd, v2_file_header()),
     {ok, #writer{fd = Fd, buffer = prim_buffer:new()}}.
 
@@ -1554,6 +1552,9 @@ writer_recover(Dir, Num, Offset) ->
     {ok, Offset} = file:position(Fd, Offset),
     ok = file:truncate(Fd),
     {ok, #writer{fd = Fd, buffer = prim_buffer:new()}}.
+
+writer_truncate(#writer{fd = Fd}) ->
+    ok = file:truncate(Fd).
 
 writer_append(#writer{buffer = Buffer}, MsgId, MsgBodyBin) ->
     MsgBodyBinSize = byte_size(MsgBodyBin),
