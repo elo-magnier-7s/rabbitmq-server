@@ -702,10 +702,10 @@ reader_open(Reader, Dir, File, LastV1File) ->
             {ok, Fd0};
         {_AnotherFile, Fd0, _} ->
             ok = file:close(Fd0),
-            file:open(form_filename(Dir, filenum_to_name(File, LastV1File)),
+            file:open(form_filename(Dir, filenum_to_name_for_format(File, Format)),
                       [binary, read, raw]);
         undefined ->
-            file:open(form_filename(Dir, filenum_to_name(File, LastV1File)),
+            file:open(form_filename(Dir, filenum_to_name_for_format(File, Format)),
                       [binary, read, raw])
     end,
     {File, Fd, Format}.
@@ -1623,10 +1623,12 @@ file_format(_,     _)                          -> v2.
 %% used at every site that is only ever writing/creating a brand new
 %% file, since new files are always v2.
 filenum_to_name(File, LastV1File) ->
-    case file_format(File, LastV1File) of
-        v1 -> integer_to_list(File) ++ ?FILE_EXTENSION_V1;
-        v2 -> integer_to_list(File) ++ ?FILE_EXTENSION_V2
-    end.
+    filenum_to_name_for_format(File, file_format(File, LastV1File)).
+
+filenum_to_name_for_format(File, v1) ->
+	integer_to_list(File) ++ ?FILE_EXTENSION_V1;
+filenum_to_name_for_format(File, v2) ->
+	integer_to_list(File) ++ ?FILE_EXTENSION_V2.
 
 filename_to_num(FileName) -> list_to_integer(filename:rootname(FileName)).
 
