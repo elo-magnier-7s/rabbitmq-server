@@ -2429,11 +2429,15 @@ do_compact_file_v1(_, Offset, _, [], IndexAcc) ->
 %%
 %% The scanner only ever looks at the HOLE record's own 5-byte header
 %% to know how much to skip; it never reads the inner bytes. We zero
-%% them anyway so that whatever used to be there (message bytes we no
-%% longer want readable by a raw scan, or unrelated leftover data) is
-%% actually gone, and so that a crash partway through this write can
-%% only ever leave zeros behind, never something that happens to look
-%% like a valid record.
+%% them anyway so that a completed write leaves no message bytes
+%% behind for a raw scan (a salvage tool, for instance) to recover.
+%%
+%% This doesn't add crash resilience: the zeros are the last bytes in
+%% the pwrite, written after the message and the header, so a write
+%% torn partway through is, if anything, more likely to leave old
+%% bytes behind unzeroed than to leave zeros. What a scanner relies on
+%% after a crash is the header's own type and size landing intact,
+%% which zeroing the payload does nothing for.
 hole_bytes(0) ->
     <<>>;
 hole_bytes(Size) when Size < 5 ->
