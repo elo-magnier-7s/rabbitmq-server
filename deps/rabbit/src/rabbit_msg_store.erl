@@ -867,27 +867,26 @@ init([VHost, Type, BaseDir, ClientRefs, StartupFunState]) ->
 %% a correct 64-byte header out of implicit zero-fill.
 open_current_file(Dir, CurFile, CurOffset, LastV1File, FileSummaryEts) ->
     case file_format(CurFile, LastV1File) of
+        %% v1 files can't take v2 records, so roll over to a brand new file.
         v1 ->
-            NextFile = CurFile + 1,
-            true = ets:insert(FileSummaryEts, #file_summary {
-                                file             = NextFile,
-                                valid_total_size = 0,
-                                file_size        = ?V2_HEADER_SIZE,
-                                locked           = false }),
-            {ok, Hdl} = writer_open(Dir, NextFile),
-            {NextFile, ?V2_HEADER_SIZE, Hdl};
+            open_new_current_file(Dir, CurFile + 1, FileSummaryEts);
+        %% The v2 file has no valid data yet (e.g. just recovered with
+        %% nothing in it): reopen it fresh rather than roll over.
         v2 when CurOffset =< ?V2_HEADER_SIZE ->
-            true = ets:insert(FileSummaryEts, #file_summary {
-                                file             = CurFile,
-                                valid_total_size = 0,
-                                file_size        = ?V2_HEADER_SIZE,
-                                locked           = false }),
-            {ok, Hdl} = writer_open(Dir, CurFile),
-            {CurFile, ?V2_HEADER_SIZE, Hdl};
+            open_new_current_file(Dir, CurFile, FileSummaryEts);
         v2 ->
             {ok, Hdl} = writer_recover(Dir, CurFile, CurOffset),
             {CurFile, CurOffset, Hdl}
     end.
+
+open_new_current_file(Dir, File, FileSummaryEts) ->
+    true = ets:insert(FileSummaryEts, #file_summary {
+                        file             = File,
+                        valid_total_size = 0,
+                        file_size        = ?V2_HEADER_SIZE,
+                        locked           = false }),
+    {ok, Hdl} = writer_open(Dir, File),
+    {File, ?V2_HEADER_SIZE, Hdl}.
 
 prioritise_call(Msg, _From, _Len, _State) ->
     case Msg of
