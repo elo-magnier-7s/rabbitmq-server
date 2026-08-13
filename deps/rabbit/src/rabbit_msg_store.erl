@@ -40,18 +40,14 @@
 -define(CLEAN_FILENAME, "clean.dot").
 -define(FILE_SUMMARY_FILENAME, "file_summary.ets").
 
--define(FILE_EXTENSION_V1,     ".rdq").
--define(FILE_EXTENSION_V2,     ".sqs").
+-define(FILE_EXTENSION_V1, ".rdq").
+-define(FILE_EXTENSION_V2, ".sqs").
 
-%% v2 segment file header: MAGIC:32, VERSION:8, reserved (zero-filled).
-%% "RSQS" (Rabbit Shared Queue Store), distinct from "RCQS"/"RCQI".
--define(V2_MAGIC,       16#52535153).
--define(V2_VERSION,     2).
--define(V2_HEADER_SIZE, 64).
+-define(V2_MAGIC, 16#52535153). %% "RSQS"
+-define(V2_HEADER_SIZE, 64). %% bytes
 
-%% v2 record types. Type 0 is reserved forever: a zero-filled or
-%% uninitialised region can then never accidentally look like a
-%% valid record.
+%% Record 0 is reserved forever so that zero-filled regions
+%% never look like valid records.
 -define(REC_RESERVED,   0).
 -define(REC_SMALL_HOLE, 1).
 -define(REC_HOLE,       2).
@@ -736,9 +732,6 @@ reader_pread_parse_v1([<<>>]) ->
 reader_pread_parse_v1([<<>>|Tail]) ->
     reader_pread_parse_v1(Tail).
 
-%% Locations come straight from the index with exact total sizes, so we
-%% trust Type/Size here rather than re-validating them (that is the
-%% scanner's job).
 reader_pread_parse_v2([<<?REC_MESSAGE:8, Size:32,
                          _MsgId:16/binary,
                          Rest0/bits>>|Tail]) ->
@@ -1415,10 +1408,7 @@ write_large_message(MsgId, MsgBodyBin,
     %% Write the message directly and close the file.
     TotalSize = writer_direct_write(LargeMsgHdl, MsgId, MsgBodyBin),
     ok = writer_close(LargeMsgHdl),
-    %% Update ets with the new information. Either way the large message
-    %% lands immediately after the header: LargeMsgFile is either the
-    %% current file with nothing but its header written so far, or a
-    %% freshly opened file whose header was just written by writer_open/2.
+    %% Update ets with the new information.
     ok = index_insert(IndexEts,
            #msg_location { msg_id = MsgId, ref_count = 1, file = LargeMsgFile,
                            offset = ?V2_HEADER_SIZE, total_size = TotalSize }),
@@ -1544,10 +1534,7 @@ should_mask_action(CRef, MsgId, #msstate{
 
 -define(MAX_BUFFER_SIZE, 1048576). %% 1MB.
 
-%% Writes always produce v2 (release N onward): writer_open/writer_recover
-%% are only ever reached for the current write file, which is always v2
-%% (see open_current_file/5, which forces a roll away from any v1 current
-%% file before either is ever called).
+%% Writes always produce v2 files.
 writer_open(Dir, Num) ->
     {ok, Fd} = file:open(form_filename(Dir, filenum_to_name(Num, none)),
                          [read, write, binary, raw]),
@@ -1560,7 +1547,7 @@ writer_open(Dir, Num) ->
     {ok, #writer{fd = Fd, buffer = prim_buffer:new()}}.
 
 v2_file_header() ->
-    <<?V2_MAGIC:32, ?V2_VERSION:8, 0:(8 * (?V2_HEADER_SIZE - 5))>>.
+    <<?V2_MAGIC:32, 2:8, 0:(8 * (?V2_HEADER_SIZE - 5))>>.
 
 writer_recover(Dir, Num, Offset) ->
     {ok, Fd} = file:open(form_filename(Dir, filenum_to_name(Num, none)),
