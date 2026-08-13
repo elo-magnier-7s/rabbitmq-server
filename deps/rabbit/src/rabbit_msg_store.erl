@@ -2306,25 +2306,26 @@ compact_file(File, FileSize,
     %% that's OK. That means we have little to do as the file is
     %% about to be deleted.
     Messages = scan_and_vacuum_message_file(Format, File, State),
-    %% Blank holes. We must do this first otherwise the file is left
-    %% with data that may confuse the code (for example data that looks
-    %% like a message, isn't a message, but spans over a real message).
-    %% We blank more than is likely required but better safe than sorry.
-    blank_holes_in_file(Format, Fd, Messages),
-    %% Compact the file.
     StartOffset = compact_start_offset(Format),
-    {ok, TruncateSize, IndexUpdates} = do_compact_file(Fd, StartOffset, Messages, lists:reverse(Messages), []),
-    %% do_compact_file/5 only ever pwrites message bytes: when it moves an
-    %% end message into a hole that the message doesn't exactly fill (the
-    %% common case), whatever is left of that hole is now unmarked,
-    %% arbitrary bytes rather than a HOLE/SMALL_HOLE record. v1's scanner
-    %% tolerates that (it byte-shifts through anything that doesn't look
-    %% like a message), but v2's does not by design, so leaving it would
-    %% make the next scan of this file (recovery, salvage, or another
-    %% compaction) crash on an unrecognised record type.
-    case Format of
-        v2 -> rewrite_holes_after_compaction(Fd, Messages, IndexUpdates);
-        v1 -> ok
+    {ok, TruncateSize, IndexUpdates} = case Format of
+        v1 ->
+            %% v1 has no typed hole record to fall back on, so leftover
+            %% message bytes are zero-filled up front, before moving
+            %% anything: unchanged from before the v2 format existed.
+            blank_holes_in_file_v1(Fd, Messages),
+            do_compact_file(Fd, StartOffset, Messages, lists:reverse(Messages), []);
+        v2 ->
+            %% We decide the whole compaction plan first, as pure data,
+            %% then write it. This way nothing is ever written based on
+            %% information that a later part of the plan could still
+            %% invalidate. Every write coming out of the plan either
+            %% moves a message together with a hole record for whatever
+            %% hole space is left after it, or writes a lone hole record
+            %% for a gap nothing moves into, so the file is always fully
+            %% valid and scannable at every point during compaction: a
+            %% crash never leaves an unmarked, ambiguous gap for the next
+            %% scan (this one, recovery, or the salvage tool) to trip over.
+            do_compact_file_v2(Fd, StartOffset, Messages)
     end,
     %% Sync and close the file.
     ok = file:sync(Fd),
@@ -2368,24 +2369,8 @@ compact_file(File, FileSize,
     garbage_collect(),
     ok.
 
-%% Messages is sorted by descending offset (scan_and_vacuum_message_file
-%% returns end-of-file first); apply the moves recorded in IndexUpdates
-%% to get each surviving message's final offset, then sort ascending so
-%% blank_holes_in_file_v2/1 can walk consecutive pairs and mark whatever
-%% gaps remain between them.
-rewrite_holes_after_compaction(Fd, Messages, IndexUpdates) ->
-    FinalMessages = lists:keysort(#msg_location.offset,
-        [case lists:keyfind(MsgId, 1, IndexUpdates) of
-             {MsgId, NewOffset} -> M#msg_location{ offset = NewOffset };
-             false              -> M
-         end || M = #msg_location{ msg_id = MsgId } <- Messages]),
-    blank_holes_in_file_v2(Fd, FinalMessages).
-
 compact_start_offset(v1) -> 0;
 compact_start_offset(v2) -> ?V2_HEADER_SIZE.
-
-blank_holes_in_file(v1, Fd, Messages) -> blank_holes_in_file_v1(Fd, Messages);
-blank_holes_in_file(v2, Fd, Messages) -> blank_holes_in_file_v2(Fd, Messages).
 
 %% We must special case the blanking of the beginning of the file.
 blank_holes_in_file_v1(Fd, [#msg_location{ offset = Offset }|Tail])
@@ -2412,41 +2397,6 @@ blank_holes_in_file_v1_1(Fd, [_|Tail]) ->
 %% not write there (no confusion possible) and truncate afterwards.
 blank_holes_in_file_v1_1(_, []) ->
     ok.
-
-%% Same shape as the v1 variant above, except gaps become explicit
-%% HOLE/SMALL_HOLE records instead of being zero-filled, and the gap
-%% before the first message (if any) starts right after the header,
-%% never at byte 0 (which must never be touched: that's where the
-%% MAGIC/VERSION header lives).
-blank_holes_in_file_v2(Fd, [#msg_location{ offset = Offset }|Tail])
-        when Offset =/= ?V2_HEADER_SIZE ->
-    ok = write_hole(Fd, ?V2_HEADER_SIZE, Offset - ?V2_HEADER_SIZE),
-    blank_holes_in_file_v2_1(Fd, Tail);
-blank_holes_in_file_v2(Fd, Messages) ->
-    blank_holes_in_file_v2_1(Fd, Messages).
-
-blank_holes_in_file_v2_1(Fd, [
-            #msg_location{ offset = OneOffset, total_size = OneSize },
-            #msg_location{ offset = TwoOffset } = Two
-        |Tail]) when OneOffset + OneSize < TwoOffset ->
-    Offset = OneOffset + OneSize,
-    ok = write_hole(Fd, Offset, TwoOffset - Offset),
-    blank_holes_in_file_v2_1(Fd, [Two|Tail]);
-blank_holes_in_file_v2_1(Fd, [_|Tail]) ->
-    blank_holes_in_file_v2_1(Fd, Tail);
-blank_holes_in_file_v2_1(_, []) ->
-    ok.
-
-%% gap_size == 0  -> nothing
-%% gap_size <  5  -> 1..4 SMALL_HOLE bytes
-%% gap_size >= 5  -> one HOLE record; inner bytes are left untouched,
-%%                   the scanner skips them without reading them.
-write_hole(_Fd, _Offset, 0) ->
-    ok;
-write_hole(Fd, Offset, Size) when Size < 5 ->
-    ok = file:pwrite(Fd, Offset, binary:copy(<<?REC_SMALL_HOLE:8>>, Size));
-write_hole(Fd, Offset, Size) ->
-    ok = file:pwrite(Fd, Offset, <<?REC_HOLE:8, Size:32>>).
 
 %% If the message at the end fits into the hole we have found, we copy it there.
 %% We will do the ets:updates after the data is synced to disk.
@@ -2482,6 +2432,109 @@ do_compact_file(Fd, _, [#msg_location{ offset = StartMsgOffset, total_size = Sta
 %% The offset is the truncate size of the file.
 do_compact_file(_, Offset, _, [], IndexAcc) ->
     {ok, Offset, IndexAcc}.
+
+%% gap_size == 0  -> nothing
+%% gap_size <  5  -> 1..4 SMALL_HOLE bytes
+%% gap_size >= 5  -> one HOLE record, inner bytes zeroed
+%%
+%% The scanner only ever looks at the HOLE record's own 5-byte header
+%% to know how much to skip; it never reads the inner bytes. We zero
+%% them anyway so that whatever used to be there (message bytes we no
+%% longer want readable by a raw scan, or unrelated leftover data) is
+%% actually gone, and so that a crash partway through this write can
+%% only ever leave zeros behind, never something that happens to look
+%% like a valid record.
+hole_bytes(0) ->
+    <<>>;
+hole_bytes(Size) when Size < 5 ->
+    binary:copy(<<?REC_SMALL_HOLE:8>>, Size);
+hole_bytes(Size) ->
+    <<?REC_HOLE:8, Size:32, 0:(Size - 5)/unit:8>>.
+
+do_compact_file_v2(Fd, StartOffset, Messages) ->
+    {Plan, TruncateSize} = plan_compact_file_v2(StartOffset, Messages, lists:reverse(Messages), []),
+    %% The plan never accounts for the gap, if any, between the start
+    %% of the file and its first entry: prepend a zero-size entry
+    %% ending at StartOffset so that gap is written like any other.
+    IndexUpdates = write_compact_file_v2(Fd, [{kept, none, StartOffset, 0}|Plan]),
+    {ok, TruncateSize, IndexUpdates}.
+
+%% Same decisions as do_compact_file/5: fill the hole between the
+%% write cursor and the next not-yet-decided message with messages
+%% taken from the end of the file, packing as many as fit; a message
+%% that doesn't fit is left where it is. Unlike do_compact_file/5,
+%% this never touches the file: it only decides the final, static
+%% layout, so nothing here can be invalidated by a read or a write
+%% that a later decision hasn't been made yet when it happens.
+plan_compact_file_v2(Offset, Start = [#msg_location{ offset = StartMsgOffset }|_],
+        [#msg_location{ msg_id = EndMsgId, offset = EndMsgOffset, total_size = EndMsgSize }|EndTail],
+        Acc)
+        when EndMsgSize =< StartMsgOffset - Offset ->
+    NewOffset = Offset + EndMsgSize,
+    Entry = {moved, EndMsgId, EndMsgOffset, EndMsgSize, Offset},
+    case StartMsgOffset of
+        EndMsgOffset ->
+            %% We moved the last message we could.
+            {lists:reverse([Entry|Acc]), NewOffset};
+        _ ->
+            %% We may be able to fit another message in the same hole.
+            plan_compact_file_v2(NewOffset, Start, EndTail, [Entry|Acc])
+    end;
+%% If the message didn't fit into the hole and this was the last message
+%% we could move (start and end have the same message), we leave it where
+%% it is. The truncate size is right after this last message.
+plan_compact_file_v2(_, [#msg_location{ msg_id = MsgId, offset = MsgOffset, total_size = MsgSize }|_],
+        [#msg_location{ offset = MsgOffset }|_], Acc) ->
+    {lists:reverse([{kept, MsgId, MsgOffset, MsgSize}|Acc]), MsgOffset + MsgSize};
+%% Regardless of where we are in the file, even if there is a small hole, if the last
+%% message can't fit it, we skip to after the hole + the next message to look for
+%% another hole, leaving this one where it is.
+plan_compact_file_v2(_, [#msg_location{ msg_id = MsgId, offset = StartMsgOffset, total_size = StartMsgSize }|StartTail],
+        End, Acc) ->
+    plan_compact_file_v2(StartMsgOffset + StartMsgSize, StartTail, End,
+        [{kept, MsgId, StartMsgOffset, StartMsgSize}|Acc]);
+%% We have moved or accounted for all messages in the file. Stop.
+%% The offset is the truncate size of the file.
+plan_compact_file_v2(Offset, _, [], Acc) ->
+    {lists:reverse(Acc), Offset}.
+
+%% Write out what the plan decided. A moved message gets its bytes
+%% plus a hole record for the gap up to whatever the plan puts right
+%% after it, in one pwrite. A kept message is otherwise left
+%% untouched, but still gets a lone hole record written if the plan
+%% doesn't put anything immediately after it, since that gap would
+%% otherwise be left over, unmarked, from before this compaction ran.
+%% The last entry never gets a trailing hole written: whatever comes
+%% after it is beyond the truncate size and goes away regardless.
+write_compact_file_v2(Fd, [Entry|Rest]) ->
+    NextStart = case Rest of
+        [{moved, _, _, _, NextOffset}|_] -> NextOffset;
+        [{kept, _, NextOffset, _}|_] -> NextOffset;
+        [] -> none
+    end,
+    write_compact_entry_v2(Fd, Entry, NextStart) ++ write_compact_file_v2(Fd, Rest);
+write_compact_file_v2(_, []) ->
+    [].
+
+write_compact_entry_v2(Fd, {moved, MsgId, OldOffset, Size, NewOffset}, NextStart) ->
+    {ok, Bytes} = file:pread(Fd, OldOffset, Size),
+    Hole = case NextStart of
+        none -> <<>>;
+        _    -> hole_bytes(NextStart - (NewOffset + Size))
+    end,
+    ok = file:pwrite(Fd, NewOffset, [Bytes, Hole]),
+    [{MsgId, NewOffset}];
+write_compact_entry_v2(Fd, {kept, _MsgId, Offset, Size}, NextStart) ->
+    case NextStart of
+        none ->
+            ok;
+        _ ->
+            case hole_bytes(NextStart - (Offset + Size)) of
+                <<>>  -> ok;
+                Hole -> ok = file:pwrite(Fd, Offset + Size, Hole)
+            end
+    end,
+    [].
 
 -spec truncate_file(non_neg_integer(), non_neg_integer(), integer(), gc_state()) -> ok | defer.
 
@@ -2539,7 +2592,9 @@ delete_file(File, State = #gc_state { file_summary_ets = FileSummaryEts,
 scan_and_vacuum_message_file(Format, File, #gc_state{ index_ets    = IndexEts,
                                                        last_v1_file = LastV1File,
                                                        dir          = Dir }) ->
-    %% Messages here will be end-of-file at start-of-list
+    %% The scanner itself returns entries end-of-file-first (descending
+    %% offset); the reverse/1 below flips that, so what this function
+    %% returns is ascending offset order (start-of-file first).
     Path = form_filename(Dir, filenum_to_name(File, LastV1File)),
     {ok, Messages} = scan_file_for_valid_messages(Format, Path,
         fun ({MsgId, TotalSize, Offset}) ->
