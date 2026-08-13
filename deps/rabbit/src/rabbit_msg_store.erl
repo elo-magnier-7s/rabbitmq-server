@@ -2313,7 +2313,7 @@ compact_file(File, FileSize,
             %% message bytes are zero-filled up front, before moving
             %% anything: unchanged from before the v2 format existed.
             blank_holes_in_file_v1(Fd, Messages),
-            do_compact_file(Fd, StartOffset, Messages, lists:reverse(Messages), []);
+            do_compact_file_v1(Fd, StartOffset, Messages, lists:reverse(Messages), []);
         v2 ->
             %% We decide the whole compaction plan first, as pure data,
             %% then write it. This way nothing is ever written based on
@@ -2402,7 +2402,7 @@ blank_holes_in_file_v1_1(_, []) ->
 
 %% If the message at the end fits into the hole we have found, we copy it there.
 %% We will do the ets:updates after the data is synced to disk.
-do_compact_file(Fd, Offset, Start = [#msg_location{ offset = StartMsgOffset }|_],
+do_compact_file_v1(Fd, Offset, Start = [#msg_location{ offset = StartMsgOffset }|_],
         [#msg_location{ msg_id = EndMsgId, offset = EndMsgOffset, total_size = EndMsgSize }|EndTail],
         IndexAcc)
         when EndMsgSize =< StartMsgOffset - Offset ->
@@ -2415,24 +2415,24 @@ do_compact_file(Fd, Offset, Start = [#msg_location{ offset = StartMsgOffset }|_]
             {ok, Offset + EndMsgSize, [{EndMsgId, Offset}|IndexAcc]};
         _ ->
             %% We may be able to fit another message in the same hole.
-            do_compact_file(Fd, Offset + EndMsgSize, Start, EndTail,
+            do_compact_file_v1(Fd, Offset + EndMsgSize, Start, EndTail,
                 [{EndMsgId, Offset}|IndexAcc])
     end;
 %% If the message didn't fit into the hole and this was the last message
 %% we could move (start and end have the same message), we stop there.
 %% The truncate size is right after this last message.
-do_compact_file(_, _, [#msg_location{ offset = MsgOffset, total_size = MsgSize }|_],
+do_compact_file_v1(_, _, [#msg_location{ offset = MsgOffset, total_size = MsgSize }|_],
         [#msg_location{ offset = MsgOffset }|_], IndexAcc) ->
     {ok, MsgOffset + MsgSize, IndexAcc};
 %% Regardless of where we are in the file, even if there is a small hole, if the last
 %% message can't fit it, we skip to after the hole + the next message to look for
 %% another hole.
-do_compact_file(Fd, _, [#msg_location{ offset = StartMsgOffset, total_size = StartMsgSize }|StartTail],
+do_compact_file_v1(Fd, _, [#msg_location{ offset = StartMsgOffset, total_size = StartMsgSize }|StartTail],
         End, IndexAcc) ->
-    do_compact_file(Fd, StartMsgOffset + StartMsgSize, StartTail, End, IndexAcc);
+    do_compact_file_v1(Fd, StartMsgOffset + StartMsgSize, StartTail, End, IndexAcc);
 %% We have moved all messages in the file. Stop.
 %% The offset is the truncate size of the file.
-do_compact_file(_, Offset, _, [], IndexAcc) ->
+do_compact_file_v1(_, Offset, _, [], IndexAcc) ->
     {ok, Offset, IndexAcc}.
 
 %% gap_size == 0  -> nothing
@@ -2458,10 +2458,10 @@ do_compact_file_v2(Fd, StartOffset, Messages) ->
     IndexUpdates = write_compact_file_v2(Fd, Plan),
     {ok, TruncateSize, IndexUpdates}.
 
-%% Same decisions as do_compact_file/5: fill the hole between the
+%% Same decisions as do_compact_file_v1/5: fill the hole between the
 %% write cursor and the next not-yet-decided message with messages
 %% taken from the end of the file, packing as many as fit; a message
-%% that doesn't fit is left where it is. Unlike do_compact_file/5,
+%% that doesn't fit is left where it is. Unlike do_compact_file_v1/5,
 %% this never touches the file: it only decides the final, static
 %% layout, so nothing here can be invalidated by a read or a write
 %% that a later decision hasn't been made yet when it happens.
