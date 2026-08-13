@@ -1762,11 +1762,23 @@ scan_v1_next_byte(<<_, Rest/bits>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
 %% a HOLE below the 5-byte minimum) are skipped without interpreting
 %% their contents. A HOLE larger than what's currently buffered is
 %% skipped via file:position/2 rather than read, so scanning cost does
-%% not scale with the size of the hole. Only a genuinely unrecognised
-%% Type byte (corruption unrelated to a simple torn write) crashes;
-%% a record whose Size does not fit within the file is treated as a
+%% not scale with the size of the hole.
+%%
+%% Type/Size validating is not, on its own, proof that a record is
+%% real: a torn write can produce a plausible-looking Type and Size by
+%% coincidence. We tighten this with two invariants compaction never
+%% violates, so any violation is treated as corruption rather than
+%% something to recover from: a hole (of either kind) is never
+%% immediately followed by another hole, and a SMALL_HOLE run is never
+%% 5 bytes or longer. A MESSAGE record's body must additionally decode
+%% via binary_to_term/1, which a torn write is astronomically unlikely
+%% to produce by chance.
+%%
+%% A record whose Size does not fit within the file is treated as a
 %% torn last write and the remainder of the file is discarded, exactly
-%% as in v1.
+%% as in v1. We never fall back to scanning the next byte: that is
+%% exactly the kind of guess that could land on something that merely
+%% looks like a record.
 
 scan_v2_file_for_valid_messages(Path, Fun) ->
     case file:open(Path, [read, binary, raw]) of
@@ -1802,8 +1814,39 @@ scan_v2(Buffer, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
             scan_v2_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
     end.
 
+%% Reads fresh data right after skipping a HOLE via file:position/2 (its
+%% payload was too large to have been buffered), and rejects outright if
+%% the very next record is also a hole: two holes never legitimately sit
+%% back to back (see the comment on the HOLE clauses below).
+scan_v2_after_hole(Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
+    case file:read(Fd, ?SCAN_BLOCK_SIZE) of
+        eof ->
+            Acc;
+        {ok, Data} ->
+            case Data of
+                <<?REC_HOLE:8, _/bits>> ->
+                    error({rabbit_msg_store_v2_scan, hole_after_hole, Offset});
+                <<?REC_SMALL_HOLE:8, _/bits>> ->
+                    error({rabbit_msg_store_v2_scan, hole_after_hole, Offset});
+                _ ->
+                    scan_v2_data(Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc)
+            end
+    end.
+
 %% Runs of SMALL_HOLE are bounded to at most 4 bytes by construction
-%% (see write_hole/3), so skipping one byte at a time here is still O(1).
+%% (see hole_bytes/1): a 5th in a row can only be corruption.
+scan_v2_data(<<?REC_SMALL_HOLE:8, ?REC_SMALL_HOLE:8, ?REC_SMALL_HOLE:8,
+               ?REC_SMALL_HOLE:8, ?REC_SMALL_HOLE:8, _/bits>>,
+        _Fd, _Fun, Offset, _FileSize, _MsgIdsFound, _Acc) ->
+    error({rabbit_msg_store_v2_scan, small_hole_run_too_long, Offset});
+%% A hole is never immediately followed by another hole: compaction only
+%% ever writes a hole as the trailing remainder of a move, immediately
+%% followed by real message data (either the next moved message, or a
+%% message left in place untouched); it never writes a hole immediately
+%% after another hole. Two adjacent holes can only mean corruption.
+scan_v2_data(<<?REC_SMALL_HOLE:8, ?REC_HOLE:8, _/bits>>,
+        _Fd, _Fun, Offset, _FileSize, _MsgIdsFound, _Acc) ->
+    error({rabbit_msg_store_v2_scan, hole_after_hole, Offset + 1});
 scan_v2_data(<<?REC_SMALL_HOLE:8, Rest/bits>>, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
     scan_v2_data(Rest, Fd, Fun, Offset + 1, FileSize, MsgIdsFound, Acc);
 
@@ -1820,11 +1863,23 @@ scan_v2_data(<<?REC_HOLE:8, Size:32, Rest0/bits>>, Fd, Fun, Offset, FileSize, Ms
         false ->
             InnerSize = Size - 5,
             case Rest0 of
-                <<_Inner:InnerSize/binary, Rest/bits>> ->
-                    scan_v2_data(Rest, Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc);
+                <<_Inner:InnerSize/binary, Rest/bits>> when Rest =/= <<>> ->
+                    case Rest of
+                        <<NextType:8, _/bits>>
+                                when NextType =:= ?REC_HOLE; NextType =:= ?REC_SMALL_HOLE ->
+                            error({rabbit_msg_store_v2_scan, hole_after_hole, Offset + Size});
+                        _ ->
+                            scan_v2_data(Rest, Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc)
+                    end;
+                <<_Inner:InnerSize/binary>> ->
+                    %% Fully buffered, but nothing left yet to check what
+                    %% immediately follows: read more before deciding.
+                    scan_v2_after_hole(Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc);
                 _ ->
+                    %% Payload too large to have been buffered: skip over
+                    %% it without reading it, same as before.
                     {ok, _} = file:position(Fd, Offset + Size),
-                    scan_v2(<<>>, Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc)
+                    scan_v2_after_hole(Fd, Fun, Offset + Size, FileSize, MsgIdsFound, Acc)
             end
     end;
 scan_v2_data(<<?REC_HOLE:8, _/bits>> = Data, Fd, Fun, Offset, FileSize, MsgIdsFound, Acc) ->
@@ -1842,7 +1897,18 @@ scan_v2_data(<<?REC_MESSAGE:8, Size:32, Rest0/bits>> = Data, Fd, Fun, Offset, Fi
             %% MsgId (16 bytes) is included below; this is the body only.
             PayloadLen = Size - 21,
             case Rest0 of
-                <<MsgIdInt:128, _Body:PayloadLen/binary, Rest/bits>> ->
+                <<MsgIdInt:128, Body:PayloadLen/binary, Rest/bits>> ->
+                    %% A torn write reproducing a syntactically valid
+                    %% Erlang external term by chance is astronomically
+                    %% unlikely, so this catches a Type/Size that happened
+                    %% to validate numerically but isn't really a message,
+                    %% regardless of what MsgId lookup would say below.
+                    try binary_to_term(Body) of
+                        _ -> ok
+                    catch
+                        error:badarg ->
+                            error({rabbit_msg_store_v2_scan, invalid_message_body, Offset})
+                    end,
                     case MsgIdsFound of
                         %% Remnant of a crash mid-compaction: the same
                         %% message exists at an earlier (and later, here)

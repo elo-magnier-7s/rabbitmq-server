@@ -946,7 +946,7 @@ msg_store_file_scan_v2_1(Config) ->
     ok = Scan([{hole, 1024 * 1024}]),
     %% One-message files, with and without surrounding holes.
     ok = Scan([{msg, gen_id(), gen_msg()}]),
-    ok = Scan([{msg, gen_id(), <<>>}]),
+    ok = Scan([{msg, gen_id(), term_to_binary(<<>>)}]),
     ok = Scan([{small_hole, 3}, {msg, gen_id(), gen_msg()}]),
     ok = Scan([{hole, 1024}, {msg, gen_id(), gen_msg()}]),
     ok = Scan([{msg, gen_id(), gen_msg()}, {small_hole, 2}]),
@@ -1183,7 +1183,11 @@ gen_msg(MaxSize) ->
     %% We remove 255 to avoid false positives. In a running
     %% rabbit node we will not get false positives because
     %% we also check messages against the index.
-    << <<case B of 255 -> 254; _ -> B end>> || <<B>> <= Bytes >>.
+    Bytes1 = << <<case B of 255 -> 254; _ -> B end>> || <<B>> <= Bytes >>,
+    %% A real message body is always term_to_binary/1-encoded (see
+    %% write_message/3): the v2 scanner now validates that, so a body
+    %% that isn't a real encoded term would be rejected as corruption.
+    term_to_binary(Bytes1).
 
 gen_msg_file(Config, Blocks) ->
     PrivDir = ?config(priv_dir, Config),
