@@ -2100,7 +2100,7 @@ build_index_worker(Gatherer, #msstate { index_ets = IndexEts, dir = Dir,
                                         last_v1_file = LastV1File },
                    File, Files) ->
     Format = file_format(File, LastV1File),
-    Path = form_filename(Dir, filenum_to_name(File, LastV1File)),
+    Path = form_filename(Dir, filenum_to_name_for_format(File, Format)),
     ?LOG_DEBUG("Rebuilding message location index from ~ts (~B file(s) remaining)",
                      [Path, length(Files)]),
     %% The scan function already dealt with duplicate messages
@@ -2300,7 +2300,7 @@ compact_file(File, FileSize,
     %% how much data was reclaimed as a result of compaction.
     [#file_summary{file_size = FileSize}] = ets:lookup(FileSummaryEts, File),
     %% Open the file.
-    FileName = filenum_to_name(File, LastV1File),
+    FileName = filenum_to_name_for_format(File, Format),
     {ok, Fd} = file:open(form_filename(Dir, FileName), [read, write, binary, raw]),
     %% Load the messages. It's possible to get 0 messages here;
     %% that's OK. That means we have little to do as the file is
@@ -2577,20 +2577,20 @@ delete_file(File, State = #gc_state { file_summary_ets = FileSummaryEts,
         _ ->
             [#file_summary{ valid_total_size = 0,
                             file_size = FileSize }] = ets:lookup(FileSummaryEts, File),
-            [] = scan_and_vacuum_message_file(file_format(File, LastV1File), File, State),
-            ok = file:delete(form_filename(Dir, filenum_to_name(File, LastV1File))),
+            Format = file_format(File, LastV1File),
+            [] = scan_and_vacuum_message_file(Format, File, State),
+            ok = file:delete(form_filename(Dir, filenum_to_name_for_format(File, Format))),
             true = ets:delete(FileSummaryEts, File),
             ?LOG_DEBUG("Deleted empty file number ~tp; reclaimed ~tp bytes", [File, FileSize]),
             ok
     end.
 
-scan_and_vacuum_message_file(Format, File, #gc_state{ index_ets    = IndexEts,
-                                                       last_v1_file = LastV1File,
-                                                       dir          = Dir }) ->
+scan_and_vacuum_message_file(Format, File, #gc_state{ index_ets = IndexEts,
+                                                       dir       = Dir }) ->
     %% The scanner itself returns entries end-of-file-first (descending
     %% offset); the reverse/1 below flips that, so what this function
     %% returns is ascending offset order (start-of-file first).
-    Path = form_filename(Dir, filenum_to_name(File, LastV1File)),
+    Path = form_filename(Dir, filenum_to_name_for_format(File, Format)),
     {ok, Messages} = scan_file_for_valid_messages(Format, Path,
         fun ({MsgId, TotalSize, Offset}) ->
             case index_lookup(IndexEts, MsgId) of
